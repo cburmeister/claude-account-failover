@@ -1,0 +1,30 @@
+#!/usr/bin/env bash
+# claude: a stand-in that sits in front of Claude Code on PATH.
+#
+# Everything that starts `claude` (you, a script, a terminal manager, another
+# agent) goes through claude-account, which picks the account and then runs the real
+# Claude Code. A shell function would only cover what you type yourself.
+#
+# The counter stops a loop: if this stand-in is reached again before the real
+# Claude Code has run, something resolved `claude` back to it.
+depth=$(( ${CLAUDE_ACCOUNT_DEPTH:-0} + 1 ))
+if (( depth > 2 )); then
+  echo "claude (claude-account-failover stand-in): it keeps reaching itself instead of Claude Code. Check that the real claude is on PATH after ~/bin." >&2
+  exit 126
+fi
+launcher="$(dirname "$0")/claude-account"
+if [[ ! -x $launcher ]]; then
+  # A broken install must not take `claude` away: run the real one, on the home account.
+  IFS=:
+  for dir in $PATH; do
+    candidate="$dir/claude"
+    if [[ -f $candidate && -x $candidate && ! $candidate -ef $0 ]]; then
+      echo "claude (claude-account-failover stand-in): claude-account is missing, so no account was picked. Run the installer again." >&2
+      CLAUDE_ACCOUNT_DEPTH=0 exec "$candidate" "$@"
+    fi
+  done
+  echo "claude (claude-account-failover stand-in): neither claude-account nor Claude Code was found on PATH." >&2
+  exit 127
+fi
+export CLAUDE_ACCOUNT_DEPTH=$depth
+exec "$launcher" auto "$@"

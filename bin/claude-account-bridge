@@ -1,0 +1,287 @@
+#!/usr/bin/env python3
+"""claude-account-bridge: serve the MAIN Claude account's Artifact tools to a session on another account.
+
+A stdio MCP server. It starts Claude Code's own MCP server as the main account
+(no CLAUDE_CONFIG_DIR) and passes through three tools only: Artifact,
+ArtifactComments and ArtifactData. A session on the second account that calls
+them publishes, reads and comments as the main account, so the main account
+owns everything. Nothing on the network is intercepted: the bridge sits
+between two local processes.
+
+Three things the bridge adds, because Claude Code's MCP server forgets earlier
+calls and refuses a publish that names a folder of files (`root`):
+
+- A file published once in this session goes to the same artifact again.
+- An update is refused unless the session has seen the live version. The
+  bridge remembers which versions this session read or wrote, and repeats the
+  refused publish with the overwrite flag only when the live version is one of
+  those. A version the session never saw still stops the publish.
+- A publish that replaces a published file is refused unless the session has
+  seen that file as it is now. The bridge remembers the hash of every file the
+  session listed, read or wrote, and names a refused file in
+  `overwrite_unread` only when its live hash is one the session saw.
+- A publish with `root` is staged: the bridge copies the files it names into
+  its own temporary folder, keeps their paths, and sends the publish without
+  `root`. Slides, dashboards and pages with image files need this.
+"""
+import json
+import os
+import re
+import glob
+import select
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+
+SERVED = {"Artifact", "ArtifactComments", "ArtifactData"}
+# The two refusals for a live version this server has not been shown: the first
+# time, and when the same content is sent again after that.
+STALE = re.compile(r"(?:serving version|against the newer version) ([0-9A-Za-z-]+)")
+# The same refusal with no version in it, as an artifact made from a type gives.
+UNSEEN = re.compile(r"haven't viewed the latest version|hadn't viewed the live version")
+# The refusal for published files the server has not shown this session.
+UNREAD = re.compile(r'- "([^"]+)"\s+now: sha256 ([0-9a-f]{64})')
+VERSION = re.compile(r"\(version ([0-9A-Za-z-]+)\)")
+
+
+def norm(url):
+    return (url or "").split("?")[0].split("#")[0].rstrip("/")
+
+
+def hashes_in(value):
+    """Every {path, sha256} pair in a tool answer: a file listing, a file read, or files a publish wrote."""
+    if isinstance(value, dict):
+        if isinstance(value.get("path"), str) and isinstance(value.get("sha256"), str):
+            yield value["path"], value["sha256"]
+        for inner in value.values():
+            yield from hashes_in(inner)
+    elif isinstance(value, list):
+        for inner in value:
+            yield from hashes_in(inner)
+
+
+def text_of(result):
+    return "".join(c.get("text", "") for c in result.get("content", []) if c.get("type") == "text")
+
+
+def real_claude():
+    """The real Claude Code, not the `claude` stand-in that claude-account-failover puts in front of it on PATH."""
+    known = os.environ.get("CLAUDE_ACCOUNT_REAL")
+    if known and os.access(known, os.X_OK):
+        return known
+    account = os.path.join(os.path.dirname(os.path.abspath(sys.argv[0])), "claude-account")
+    try:
+        return subprocess.check_output([account, "real"], text=True).strip() or "claude"
+    except (OSError, subprocess.CalledProcessError):
+        return "claude"
+
+
+def transcripts_of(work):
+    return os.path.expanduser("~/.claude/projects/" + re.sub(r"[^A-Za-z0-9]", "-", work))
+
+
+def sweep():
+    """Remove what an earlier run left when it was killed before it could clean up."""
+    hour_ago = time.time() - 3600
+    for old in glob.glob("/private/tmp/pa.*"):
+        try:
+            if os.path.getmtime(old) < hour_ago:
+                shutil.rmtree(old, ignore_errors=True)
+                shutil.rmtree(transcripts_of(old), ignore_errors=True)
+        except OSError:
+            pass
+    for folder in glob.glob(os.path.expanduser("~/.claude/projects/-private-tmp-pa-*")):
+        try:
+            if os.path.getmtime(folder) < hour_ago:
+                shutil.rmtree(folder, ignore_errors=True)
+        except OSError:
+            pass
+
+
+def stage(args, session_dir, work):
+    """Copy the files a publish names under `root` into the bridge's folder and drop `root`."""
+    root = args.get("root")
+    root = os.path.realpath(root if os.path.isabs(root) else os.path.join(session_dir, root))
+
+    def bring(source, served):
+        source = source if os.path.isabs(source) else os.path.join(root, source)
+        target = os.path.realpath(os.path.join(work, served))
+        if not target.startswith(work + os.sep) or not os.path.isfile(source):
+            return False                       # outside the folder, or missing: let the tool report it
+        os.makedirs(os.path.dirname(target), exist_ok=True)
+        shutil.copyfile(source, target)
+        return True
+
+    out = {k: v for k, v in args.items() if k != "root"}
+    if args.get("file_path"):
+        path = args["file_path"]
+        path = path if os.path.isabs(path) else os.path.join(root, path)
+        served = os.path.relpath(os.path.realpath(path), root)
+        if not served.startswith("..") and bring(path, served):
+            out["file_path"] = served
+    files = args.get("files")
+    if isinstance(files, dict):
+        staged = {}
+        for served, source in files.items():
+            if isinstance(source, str) and bring(source, served):
+                staged[served] = served
+            elif isinstance(source, dict) and isinstance(source.get("from"), str) and bring(source["from"], served):
+                staged[served] = dict(source, **{"from": served})
+            else:
+                staged[served] = source        # null, or a copy from another artifact
+        out["files"] = staged
+    elif isinstance(files, list):
+        for entry in files:
+            if isinstance(entry, dict) and isinstance(entry.get("path"), str):
+                bring(entry["path"], entry["path"])
+    return out
+
+
+def main():
+    session_dir = os.getcwd()
+    sweep()
+    work = os.path.realpath(tempfile.mkdtemp(prefix="pa.", dir="/tmp"))
+    transcripts = transcripts_of(work)
+    for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
+        signal.signal(sig, lambda *_: sys.exit(0))   # run the cleanup below on the way out
+    env = dict(os.environ)
+    env.pop("CLAUDE_CONFIG_DIR", None)
+    env["CLAUDE_CODE_ARTIFACT"] = "1"
+    env["CLAUDE_CODE_ARTIFACT_AUTO_OPEN"] = "0"   # the calling session opens the page itself
+    child = subprocess.Popen([real_claude(), "mcp", "serve"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                             stderr=subprocess.DEVNULL, env=env, cwd=work)
+
+    seen = {}      # artifact url -> version this session last read or wrote
+    paths = {}     # file path -> artifact url published from it in this session
+    files = {}     # (artifact url, published path) -> hash this session last saw for it
+    pending = {}   # id sent to the child -> what to do with its answer
+    counter = [0]
+
+    def to_child(msg):
+        child.stdin.write((json.dumps(msg) + "\n").encode())
+        child.stdin.flush()
+
+    def to_client(msg):
+        sys.stdout.write(json.dumps(msg) + "\n")
+        sys.stdout.flush()
+
+    def forward(msg, note):
+        counter[0] += 1
+        pending[counter[0]] = note
+        to_child(dict(msg, id=counter[0]))
+
+    def from_client(msg):
+        if "method" not in msg or "id" not in msg:
+            to_child(msg)                      # a notification, or an answer to the child
+            return
+        note = {"client_id": msg["id"], "method": msg["method"], "msg": msg}
+        if msg["method"] == "tools/call":
+            params = msg.get("params", {})
+            name, args = params.get("name"), dict(params.get("arguments") or {})
+            if name not in SERVED:
+                to_client({"jsonrpc": "2.0", "id": msg["id"], "result": {"isError": True, "content": [
+                    {"type": "text", "text": f"{name} is not served here. This server offers only: {', '.join(sorted(SERVED))}."}]}})
+                return
+            if name == "Artifact" and args.get("action", "publish") == "publish":
+                if not args.get("url") and args.get("file_path") in paths and not args.get("type_url"):
+                    args["url"] = paths[args["file_path"]]
+                note["asked_path"] = args.get("file_path")
+                if args.get("root"):
+                    args = stage(args, session_dir, work)
+                msg = dict(msg, params=dict(params, arguments=args))
+                note.update(msg=msg, publish=True)
+            elif name == "Artifact" and args.get("action") == "read" and args.get("url") and not args.get("path"):
+                note.update(read=norm(args["url"]))
+            if name == "Artifact" and args.get("url"):
+                note["about"] = norm(args["url"])
+        forward(msg, note)
+
+    def from_child(msg):
+        if "method" in msg:                    # the child's own request or notification
+            to_client(msg)
+            return
+        note = pending.pop(msg.get("id"), None)
+        if note is None:
+            return
+        result = msg.get("result") or {}
+        if note["method"] == "tools/list" and "tools" in result:
+            result["tools"] = [t for t in result["tools"] if t.get("name") in SERVED]
+        text = text_of(result) if note["method"] == "tools/call" else ""
+        if note.get("about") and not result.get("isError"):
+            try:
+                for path, digest in hashes_in(json.loads(text)):
+                    files[(note["about"], path)] = digest
+            except ValueError:
+                pass
+        if note.get("read") and not result.get("isError"):
+            m = VERSION.search(text)
+            if m:
+                seen[note["read"]] = m.group(1)
+        if note.get("publish"):
+            args = note["msg"]["params"]["arguments"]
+            if result.get("isError"):
+                m = STALE.search(text)
+                url = norm(args.get("url"))
+                known = url in seen and (seen[url] == m.group(1) if m else bool(UNSEEN.search(text)))
+                if known and not args.get("force") and not note.get("retried"):
+                    again = dict(note["msg"], params=dict(note["msg"]["params"], arguments=dict(args, force=True)))
+                    forward(again, dict(note, msg=again, retried=True))
+                    return
+                unread = UNREAD.findall(text)
+                if unread and not note.get("overwrote") and all(files.get((url, path)) == digest for path, digest in unread):
+                    named = sorted(set(args.get("overwrite_unread") or []) | {path for path, _ in unread})
+                    again = dict(note["msg"], params=dict(note["msg"]["params"], arguments=dict(args, overwrite_unread=named)))
+                    forward(again, dict(note, msg=again, overwrote=True))
+                    return
+            else:
+                try:
+                    data = json.loads(text)
+                except ValueError:
+                    data = {}
+                if data.get("url") and data.get("version"):
+                    seen[norm(data["url"])] = data["version"]
+                    if note.get("asked_path") and not args.get("type_url"):
+                        paths[note["asked_path"]] = norm(data["url"])
+        out = {"jsonrpc": "2.0", "id": note["client_id"]}
+        out.update({k: v for k, v in msg.items() if k in ("result", "error")})
+        to_client(out)
+
+    # Raw reads with our own line splitting: select() cannot see lines that a
+    # buffered reader has already pulled in.
+    client_fd, child_fd = sys.stdin.fileno(), child.stdout.fileno()
+    buffers = {client_fd: b"", child_fd: b""}
+    try:
+        while child.poll() is None:
+            ready, _, _ = select.select([client_fd, child_fd], [], [], 1)
+            for fd in ready:
+                chunk = os.read(fd, 1 << 16)
+                if not chunk:
+                    return                     # the session closed us, or the child went away
+                buffers[fd] += chunk
+                while b"\n" in buffers[fd]:
+                    line, buffers[fd] = buffers[fd].split(b"\n", 1)
+                    if not line.strip():
+                        continue
+                    try:
+                        msg = json.loads(line)
+                    except ValueError:
+                        continue
+                    (from_client if fd == client_fd else from_child)(msg)
+    finally:
+        # The child holds nothing worth saving, so stop it at once: a session
+        # that is closing may not wait for a slow shutdown.
+        try:
+            child.kill()
+            child.wait(timeout=2)
+        except Exception:
+            pass
+        shutil.rmtree(work, ignore_errors=True)
+        if "-tmp-pa-" in transcripts:
+            shutil.rmtree(transcripts, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    main()

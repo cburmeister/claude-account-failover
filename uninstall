@@ -1,0 +1,54 @@
+#!/usr/bin/env bash
+# uninstall: undo what ./install did. It does not sign any account out or delete an account's folder.
+# shellcheck disable=SC2088   # the ~ in the hook commands is literal: it is what install wrote
+set -euo pipefail
+repo=$(cd "$(dirname "$0")" && pwd -P)
+say() { printf '%s\n' "$*"; }
+real() { python3 -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$1"; }
+
+say "Removing the links in ~/bin"
+for cmd in claude claude-account publish-artifact claude-account-bridge claude-account-doctor; do
+  target="$HOME/bin/$cmd"
+  if [[ -L $target && $(real "$target") == "$repo/bin/$cmd" ]]; then
+    rm "$target"
+    [[ -e $target.before-claude-account-failover ]] && mv "$target.before-claude-account-failover" "$target" && say "  put your earlier $cmd back"
+  fi
+done
+say "  ok"
+
+settings="$HOME/.claude/settings.json"
+if [[ -s $settings ]]; then
+  say "Removing the two hooks from ~/.claude/settings.json"
+  settings_file=$(real "$settings")
+  tmp=$(mktemp)
+  jq --arg guard "~/bin/publish-artifact --guard" --arg failover "~/bin/claude-account failover-hook" '
+    def strip: map(.hooks |= map(select(.command != $guard and .command != $failover))) | map(select((.hooks | length) > 0));
+    if .hooks then
+      .hooks |= with_entries(.value |= strip) | .hooks |= with_entries(select((.value | length) > 0))
+      | if (.hooks | length) == 0 then del(.hooks) else . end
+    else . end
+  ' "$settings_file" > "$tmp" && cat "$tmp" > "$settings_file"
+  rm -f "$tmp" "$settings_file.before-claude-account-failover"
+  say "  ok"
+fi
+
+for rc in "$HOME/.zshrc" "$HOME/.bashrc"; do
+  [[ -f $rc ]] || continue
+  rc_file=$(real "$rc")
+  if grep -q '^# >>> claude-account-failover >>>$' "$rc_file"; then
+    python3 - "$rc_file" <<'PY'
+import re, sys
+path = sys.argv[1]
+text = open(path).read()
+open(path, "w").write(re.sub(r"\n?# >>> claude-account-failover >>>\n.*?# <<< claude-account-failover <<<\n", "", text, flags=re.S))
+PY
+    say "Removed the PATH line from ${rc/#$HOME/~}"
+  elif grep -q 'claude-account' "$rc_file"; then
+    say "note  ${rc/#$HOME/~} mentions claude-account outside the marked block. Remove those lines by hand."
+  fi
+done
+
+say
+say "Uninstalled. Secondary accounts are still signed in. To remove one:"
+say "    CLAUDE_CONFIG_DIR=~/.claude-2 claude auth logout && rm -rf ~/.claude-2"
+say "Until you do, a session started with CLAUDE_CONFIG_DIR=~/.claude-2 can own artifacts again."

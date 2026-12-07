@@ -1,0 +1,28 @@
+#!/usr/bin/env bash
+# fake-claude: stands in for Claude Code in the tests. No account, no network.
+#
+#   --version                 prints a version
+#   auth login|status|logout  a login record in the account's .claude.json; login signs in as $FAKE_EMAIL
+#   mcp serve                 a small MCP server that behaves like the Artifact tool (fake-mcp-server)
+#   anything else             a "session": logs its account and arguments to $FAKE_LOG. If the account is
+#                             named in $FAKE_OUT_OF_QUOTA its turn ends on a usage limit: it runs
+#                             the real StopFailure hook through a shell, as Claude Code does, and
+#                             the hook stops it. If the hook leaves it alone it exits 1.
+here=$(cd "$(dirname "$0")" && pwd)
+cfg=${CLAUDE_CONFIG_DIR:-}
+file=${cfg:+$cfg/.claude.json}; file=${file:-$HOME/.claude.json}
+account=${cfg:+${cfg##*/.claude-}}; account=${account:-1}
+case "${1:-} ${2:-}" in
+  "--version "*) echo "9.9.9 (fake Claude Code)" ;;
+  "auth login")  mkdir -p "$(dirname "$file")"; jq -n --arg e "${FAKE_EMAIL:?}" '{oauthAccount: {emailAddress: $e}}' > "$file"; echo "fake login via ${BROWSER##*/}" ;;
+  "auth status") jq -c '{loggedIn: (.oauthAccount.emailAddress != null), email: .oauthAccount.emailAddress}' "$file" 2>/dev/null || echo '{"loggedIn":false}' ;;
+  "auth logout") echo '{}' > "$file" ;;
+  "mcp serve")   exec python3 "$here/fake-mcp-server" ;;
+  *)
+    printf 'account=%s depth=%s args=%s\n' "$account" "${CLAUDE_ACCOUNT_DEPTH:-}" "$*" >> "${FAKE_LOG:-/dev/null}"
+    if [[ " ${FAKE_OUT_OF_QUOTA:-} " == *" $account "* ]]; then
+      printf '{"hook_event_name":"StopFailure","error":"rate_limit","session_id":"11111111-2222-3333-4444-555555555555"}' |
+        sh -c 'claude-account failover-hook; true'
+      exit 1
+    fi ;;
+esac

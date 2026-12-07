@@ -1,0 +1,102 @@
+#!/usr/bin/env bash
+# install: set up claude-account-failover on this machine. Safe to run again.
+#
+#   ./install             link the commands, add the hooks, run the check
+#   ./install --no-shell  never touch the shell startup file
+#
+# It changes up to three things, and ./uninstall undoes each of them:
+#   ~/bin                    links to this repo's commands, one of them a `claude`
+#                            stand-in that picks the account and runs the real Claude Code
+#   ~/.claude/settings.json  two hooks (a copy of the file is kept the first time)
+#   ~/.zshrc or ~/.bashrc    only when ~/bin is not ahead of Claude Code on PATH:
+#                            a marked line that puts it first
+# shellcheck disable=SC2088,SC2016   # the ~ and $HOME in the hook commands and the shell line are written literally, on purpose
+set -euo pipefail
+repo=$(cd "$(dirname "$0")" && pwd -P)
+shell_rc=1
+[[ ${1:-} == --no-shell ]] && shell_rc=0
+say() { printf '%s\n' "$*"; }
+real() { python3 -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$1"; }
+
+say "Checking what this needs"
+[[ $(uname) == Darwin ]] || { say "  This needs macOS: it reads usage with the login in the Keychain."; exit 1; }
+for tool in claude jq python3; do
+  command -v "$tool" >/dev/null || { say "  Missing: $tool. Install it and run this again."; exit 1; }
+done
+say "  ok  macOS, claude, jq and python3 are here"
+
+say "Linking the commands into ~/bin"
+mkdir -p "$HOME/bin"
+# Nothing is linked until both of these hold, so a refusal leaves `claude` as it was.
+if [[ ( -e $HOME/bin/claude || -L $HOME/bin/claude ) && ! $HOME/bin/claude -ef $repo/bin/claude ]]; then
+  say "  ~/bin/claude is already something else (Claude Code itself, or a link to it), so the stand-in cannot go there."
+  say "  Move it to another folder on your PATH and run this again."
+  exit 1
+fi
+real=$("$repo/bin/claude-account" real 2>/dev/null) || { say "  Claude Code is not on your PATH apart from the stand-in. Install it and run this again."; exit 1; }
+for cmd in claude claude-account publish-artifact claude-account-bridge claude-account-doctor; do
+  target="$HOME/bin/$cmd"
+  if [[ ( -e $target || -L $target ) && ! $target -ef $repo/bin/$cmd ]]; then
+    mv "$target" "$target.before-claude-account-failover"
+    say "  kept your existing $cmd as $cmd.before-claude-account-failover"
+  fi
+  ln -sfn "$repo/bin/$cmd" "$target"
+done
+say "  ok  claude (the stand-in), claude-account, publish-artifact, claude-account-bridge, claude-account-doctor"
+say "  ok  the real Claude Code is $real"
+
+say "Adding the two hooks to ~/.claude/settings.json"
+settings="$HOME/.claude/settings.json"
+mkdir -p "$HOME/.claude"
+[[ -s $settings ]] || echo '{}' > "$settings"
+jq -e . "$settings" >/dev/null || { say "  $settings is not valid JSON. Fix it and run this again."; exit 1; }
+settings_file=$(real "$settings")
+tmp=$(mktemp)
+jq --arg guard "~/bin/publish-artifact --guard" --arg failover "~/bin/claude-account failover-hook" '
+  def has($c): any(.[]?; any(.hooks[]?; .command == $c));
+  .hooks //= {}
+  | .hooks.PreToolUse = ((.hooks.PreToolUse // []) | if has($guard) then . else . + [
+      {matcher: "Artifact|mcp__claude_ai_Claude_Docs__.*", hooks: [{type: "command", command: $guard}]}] end)
+  | .hooks.StopFailure = ((.hooks.StopFailure // []) | if has($failover) then . else . + [
+      {matcher: "rate_limit", hooks: [{type: "command", command: $failover}]}] end)
+' "$settings_file" > "$tmp"
+if cmp -s "$tmp" "$settings_file"; then
+  say "  ok  both hooks were already there"
+else
+  [[ -e $settings_file.before-claude-account-failover ]] || cp "$settings_file" "$settings_file.before-claude-account-failover"
+  cat "$tmp" > "$settings_file"
+  say "  ok  added (the file as it was is in settings.json.before-claude-account-failover)"
+fi
+rm -f "$tmp"
+
+first=$(command -v claude || true)
+if [[ $first -ef $repo/bin/claude ]]; then
+  say "  ok  plain \`claude\` now goes through claude-account"
+elif [[ $shell_rc == 1 ]]; then
+  case ${SHELL##*/} in bash) rc="$HOME/.bashrc" ;; *) rc="$HOME/.zshrc" ;; esac
+  say "Putting ~/bin ahead of Claude Code on PATH, in ${rc/#$HOME/~}"
+  touch "$rc"
+  rc_file=$(real "$rc")
+  if grep -q '^# >>> claude-account-failover >>>$' "$rc_file"; then
+    say "  ok  already there. Open a new terminal."
+  else
+    printf '\n# >>> claude-account-failover >>>\n# ~/bin first, so that `claude` is the stand-in that picks the account.\nexport PATH="$HOME/bin:$PATH"\n# <<< claude-account-failover <<<\n' >> "$rc_file"
+    say "  ok  added. Open a new terminal, or run: source ${rc/#$HOME/~}"
+  fi
+else
+  say "  note  plain \`claude\` is still $first. Put ~/bin ahead of it on PATH."
+fi
+
+say
+if [[ -z $("$repo/bin/claude-account" dirs) ]]; then
+  say "Installed. You have one account so far. Add a second account with:"
+  say
+  say "    claude-account add"
+  say
+  say "It opens the sign-in in a private browser window. Sign in there as the other account."
+  say "Then run: claude-account doctor"
+else
+  say "Installed. Checking the setup:"
+  say
+  "$repo/bin/claude-account-doctor" || true
+fi

@@ -1,0 +1,13 @@
+name: test
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: macos-latest   # the tool is macOS only; /bin/bash 3.2 is what most users run
+    steps:
+      - uses: actions/checkout@v7
+      - run: brew install shellcheck
+      - run: bash --version | head -1 && jq --version && python3 --version
+      - run: shellcheck -s bash bin/claude bin/claude-account bin/publish-artifact bin/claude-account-doctor install uninstall lib/open-private test/run.sh test/fake-claude
+      - run: test/run.sh

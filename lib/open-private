@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+# open-private <url>: open a link in a private browser window.
+#
+# Signing a secondary account in has to happen in a window that is not already
+# signed in to claude.ai, or the sign-in silently picks up the main account.
+# Claude Code runs $BROWSER with the link, so `claude-account add` points
+# BROWSER here. OPEN_PRIVATE_DRY_RUN=1 prints the command instead.
+url=${1:-}
+[[ -n $url ]] || { echo "usage: open-private <url>" >&2; exit 2; }
+run() { if [[ ${OPEN_PRIVATE_DRY_RUN:-} == 1 ]]; then printf '%q ' "$@"; echo; else "$@"; fi; }
+for app in "Google Chrome" "Brave Browser" "Chromium"; do
+  [[ -d "/Applications/$app.app" ]] && { run open -na "$app" --args --incognito "$url"; exit 0; }
+done
+[[ -d "/Applications/Microsoft Edge.app" ]] && { run open -na "Microsoft Edge" --args --inprivate "$url"; exit 0; }
+[[ -d "/Applications/Firefox.app" ]] && { run open -na "Firefox" --args -private-window "$url"; exit 0; }
+echo "Open this link in a private browser window:" >&2
+echo "$url" >&2

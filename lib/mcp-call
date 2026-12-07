@@ -1,0 +1,87 @@
+#!/usr/bin/env python3
+"""mcp-call: start a stdio MCP server, make tool calls, print one JSON line per answer.
+
+usage: mcp-call [--tools] <server command...> -- '<json call>' ['<json call>' ...]
+
+Each call is {"name": ..., "arguments": {...}}. --tools prints the server's
+tool names first. A call's line is {"ok": bool, "text": "..."}. The exit code
+is 0 when the server answered every call, whatever the answers were.
+"""
+import json
+import select
+import subprocess
+import sys
+import time
+
+
+def main():
+    argv = sys.argv[1:]
+    want_tools = argv[:1] == ["--tools"]
+    if want_tools:
+        argv = argv[1:]
+    if "--" in argv:
+        split = argv.index("--")
+        command, calls = argv[:split], [json.loads(c) for c in argv[split + 1:]]
+    else:
+        command, calls = argv, []
+    proc = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    buffer = b""
+    count = 0
+
+    def ask(method, params=None, seconds=120):
+        nonlocal buffer, count
+        count += 1
+        proc.stdin.write((json.dumps({"jsonrpc": "2.0", "id": count, "method": method, "params": params or {}}) + "\n").encode())
+        proc.stdin.flush()
+        end = time.time() + seconds
+        while time.time() < end:
+            while b"\n" in buffer:
+                line, buffer = buffer.split(b"\n", 1)
+                try:
+                    msg = json.loads(line)
+                except ValueError:
+                    continue
+                if msg.get("id") == count and "method" not in msg:
+                    return msg
+            if proc.poll() is not None:
+                return None
+            if select.select([proc.stdout], [], [], 1)[0]:
+                chunk = proc.stdout.read1(1 << 16)
+                if not chunk:
+                    return None
+                buffer += chunk
+        return None
+
+    status = 0
+    try:
+        if ask("initialize", {"protocolVersion": "2025-06-18", "capabilities": {},
+                              "clientInfo": {"name": "mcp-call", "version": "1"}}, 60) is None:
+            print(json.dumps({"ok": False, "text": "the server did not start"}))
+            return 1
+        proc.stdin.write((json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}) + "\n").encode())
+        proc.stdin.flush()
+        if want_tools:
+            listing = ask("tools/list") or {}
+            print(json.dumps({"tools": [t["name"] for t in listing.get("result", {}).get("tools", [])]}))
+        for call in calls:
+            msg = ask("tools/call", call, 300)
+            if msg is None:
+                print(json.dumps({"ok": False, "text": "no answer"}))
+                status = 1
+                continue
+            result = msg.get("result") or {}
+            text = "".join(c.get("text", "") for c in result.get("content", []) if c.get("type") == "text")
+            if "error" in msg:
+                text = str(msg["error"].get("message", msg["error"]))
+            print(json.dumps({"ok": "error" not in msg and not result.get("isError"), "text": text}))
+    finally:
+        try:
+            proc.stdin.close()
+            proc.wait(timeout=6)
+        except Exception:
+            proc.kill()
+    return status
+
+
+if __name__ == "__main__":
+    sys.exit(main())

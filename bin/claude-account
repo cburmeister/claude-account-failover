@@ -1,0 +1,402 @@
+#!/usr/bin/env bash
+# claude-account: run Claude Code on one of several Claude accounts.
+#
+#   claude-account auto [claude args]   pick the account with quota left, then run
+#   claude-account <n> [claude args]    run on account n
+#   claude-account add                  sign in one more account
+#   claude-account login <n>            sign account n in again, when its sign-in has ended
+#   claude-account list                 show every account, who it is and how used it is
+#   claude-account doctor [--deep]      check the whole setup
+#   claude-account dirs                 print the config folder of every secondary account
+#   claude-account real                 print the path of the real Claude Code
+#
+# `claude` itself is a stand-in next to this file that runs "claude-account auto",
+# so every way of starting Claude Code comes through here. This script runs the
+# real Claude Code: the first `claude` on PATH that is not the stand-in.
+#
+# Account 1 is the home account: the normal ~/.claude login. It owns everything that
+# lives on claude.ai (artifacts, Docs, the Chrome extension's login). Account n
+# (2, 3, ...) is a secondary account with its own login in ~/.claude-n. "add" signs
+# one in: it opens the sign-in in a private browser window, so the sign-in
+# cannot pick up the account your normal window is signed in to, and it
+# refuses an account that turns out to be an account you already have.
+#
+# A secondary account shares the home account's settings, CLAUDE.md, rules, skills,
+# plugins, history and projects through symlinks. Account-bound state stays
+# per account. MCP servers are copied from the home account on every launch, plus
+# two that only secondary accounts get:
+#
+#   chrome  Claude Code's own Chrome server, run as the home account, because
+#           the Chrome extension is signed in to the home account. The browser
+#           tools on a secondary account are mcp__chrome__*.
+#   main    claude-account-bridge: the home account's Artifact tools, so that what a
+#           secondary account publishes belongs to the home account.
+#
+# A session that runs out of quota moves by itself. A StopFailure hook
+# (settings.json) calls "claude-account failover-hook" when a turn ends on a rate
+# limit. The hook notes the session and stops Claude Code, and claude-account,
+# which is still running underneath, resumes the same session on the account with
+# the most quota left. Print mode (-p) does not move.
+#
+# "auto" keeps to the home account until it is nearly out of quota, then moves to
+# the secondary account with the most left. CLAUDE_ACCOUNT_THRESHOLD (default 85) is the
+# percentage at which it moves. A CLAUDE_CONFIG_DIR already in the environment
+# wins: a command run from inside a session stays on that session's account.
+set -euo pipefail
+
+home_dir="$HOME/.claude"
+threshold=${CLAUDE_ACCOUNT_THRESHOLD:-85}
+[[ $threshold =~ ^[0-9]+$ ]] || threshold=85
+
+real_claude() {   # the first `claude` on PATH that is not our stand-in
+  local dir candidate shim IFS=:
+  shim="$(dirname "$0")/claude"
+  for dir in $PATH; do
+    candidate="$dir/claude"
+    [[ -f $candidate && -x $candidate ]] || continue
+    [[ $candidate -ef $shim ]] && continue
+    echo "$candidate"
+    return 0
+  done
+  return 1
+}
+# Found once and handed down, so a command started from inside a session does not search again.
+if [[ -z ${CLAUDE_ACCOUNT_REAL:-} || ! -x ${CLAUDE_ACCOUNT_REAL:-} ]]; then
+  CLAUDE_ACCOUNT_REAL=$(real_claude) || { echo "claude-account: Claude Code is not on your PATH." >&2; exit 127; }
+fi
+if [[ $CLAUDE_ACCOUNT_REAL -ef "$(dirname "$0")/claude" ]]; then
+  echo "claude-account: the only claude on your PATH is the stand-in. Install Claude Code, or fix PATH." >&2
+  exit 127
+fi
+export CLAUDE_ACCOUNT_REAL
+# Always the real program, by path. A bare `claude` here could resolve to the
+# stand-in, which runs this script again. CLAUDE_ACCOUNT_DEPTH is the stand-in's
+# loop counter; it starts again at zero for everything the real program starts.
+real() { CLAUDE_ACCOUNT_DEPTH=0 "$CLAUDE_ACCOUNT_REAL" "$@"; }
+
+account_dir() {   # account_dir <n>: the config folder; empty for the home account
+  [[ $1 == 1 ]] || echo "$HOME/.claude-$1"
+}
+
+account_config() {   # account_config <n>: the .claude.json that holds the login record
+  if [[ $1 == 1 ]]; then echo "$HOME/.claude.json"; else echo "$HOME/.claude-$1/.claude.json"; fi
+}
+
+accounts() {   # every account that is signed in, home first
+  local d n
+  echo 1
+  for d in "$HOME"/.claude-[0-9]*; do
+    [[ -d $d ]] || continue
+    n=${d##*/.claude-}
+    [[ $n =~ ^[0-9]+$ && $n -ge 2 ]] || continue
+    jq -e '.oauthAccount.emailAddress' "$d/.claude.json" >/dev/null 2>&1 && echo "$n"
+  done | sort -n
+}
+
+usage_cache() {   # the file the status line and claude-usage keep per account
+  local dir suffix=""
+  dir=$(account_dir "$1")
+  [[ -z $dir ]] || suffix="-$(printf '%s' "$dir" | shasum -a 256 | cut -c1-8)"
+  echo "${TMPDIR:-/tmp}/claude-statusline-usage$suffix.json|$suffix"
+}
+
+refresh_usage() {   # refresh an account's numbers when they are over a minute old; failures keep the old file
+  local pair cache suffix age token tmp
+  pair=$(usage_cache "$1"); cache=${pair%%|*}; suffix=${pair##*|}
+  age=$(( $(date +%s) - $(stat -f %m "$cache" 2>/dev/null || echo 0) ))
+  (( age > 60 )) || return 0
+  token=$(security find-generic-password -s "Claude Code-credentials$suffix" -w 2>/dev/null |
+    jq -r '.claudeAiOauth.accessToken // empty' 2>/dev/null) || return 0
+  [[ -n $token ]] || return 0
+  tmp=$(mktemp "$cache.XXXXXX" 2>/dev/null) || return 0
+  if curl -sS -m 5 -H "Authorization: Bearer $token" -H 'anthropic-beta: oauth-2025-04-20' \
+       https://api.anthropic.com/api/oauth/usage -o "$tmp" 2>/dev/null &&
+     jq -e '(.error | not) and ((.limits // []) | length > 0)' "$tmp" >/dev/null 2>&1; then
+    mv "$tmp" "$cache"
+  else
+    rm -f "$tmp"
+  fi
+}
+
+used() {   # used <n>: the highest percentage on any limit that has not reset since it was read; 0 when unknown
+  local pair cache pct
+  pair=$(usage_cache "$1"); cache=${pair%%|*}
+  pct=$(jq -r '[.limits[]?
+                | select((try (.resets_at | sub("\\.[0-9]+"; "") | sub("\\+00:00$"; "Z") | fromdateiso8601) catch null) as $t
+                         | $t == null or $t > now)
+                | .percent] | max // 0 | floor' "$cache" 2>/dev/null) || pct=0
+  [[ $pct =~ ^[0-9]+$ ]] || pct=0
+  echo "$pct"
+}
+
+login_ended() {   # login_ended <n>: true when the Keychain says the account's sign-in is over; unknown counts as not over
+  local pair suffix ends
+  pair=$(usage_cache "$1"); suffix=${pair##*|}
+  ends=$(security find-generic-password -s "Claude Code-credentials$suffix" -w 2>/dev/null |
+    jq -r '.claudeAiOauth.refreshTokenExpiresAt // empty | . / 1000 | floor' 2>/dev/null) || return 1
+  [[ $ends =~ ^[0-9]+$ ]] && (( ends < $(date +%s) ))
+}
+
+usable() {   # usable <n>: a secondary account whose sign-in is over is passed by, with one line that says how to fix it
+  [[ $1 == 1 ]] && return 0
+  if login_ended "$1"; then
+    echo "claude-account: account $1 is passed by: its sign-in has ended. Renew it with: claude-account login $1" >&2
+    return 1
+  fi
+}
+
+pick() {   # the home account until it reaches the threshold, then whichever account has used least
+  local n best=1 best_used here
+  for n in $(accounts); do refresh_usage "$n"; done
+  best_used=$(used 1)
+  (( best_used < threshold )) && { echo 1; return; }
+  for n in $(accounts); do
+    here=$(used "$n")
+    (( here < best_used )) && usable "$n" && { best=$n; best_used=$here; }
+  done
+  echo "$best"
+}
+
+sync_account() {   # link the home account's folder into a secondary account and bring its config up to date
+  local dir=$1 p name tmp
+  local keep=" backups cache daemon daemon-auth-cooldown daemon-auth-status.json daemon.log mcp-needs-auth-cache.json stats-cache.json telemetry .last-cleanup .credentials.json "
+  mkdir -p "$dir"
+  shopt -s dotglob nullglob
+  for p in "$home_dir"/*; do
+    name=${p##*/}
+    case $name in policy-limits.json*|remote-settings.json*) continue ;; esac
+    [[ $keep == *" $name "* ]] && continue
+    [[ -e $dir/$name || -L $dir/$name ]] || ln -s "$p" "$dir/$name"
+  done
+  shopt -u dotglob nullglob
+  [[ -f $dir/.claude.json ]] || return 0
+  # Fill UI prefs and dismissed hints from the home account (the account's own keys
+  # win), drop the fresh-install marker so it gets the same renderer, turn the
+  # built-in Chrome tools off, then mirror MCP servers and add chrome and main.
+  tmp=$(mktemp) && jq --slurpfile m "$HOME/.claude.json" --arg bridge "$HOME/bin/claude-account-bridge" --arg claude "$CLAUDE_ACCOUNT_REAL" '
+      ($m[0] | del(.projects, .mcpServers)) + .
+      | del(.firstStartVersion, .freshInstallCached)
+      | .claudeInChromeDefaultEnabled = false
+      | .mcpServers = ($m[0].mcpServers // {}) + {
+          chrome: {type: "stdio", command: "env",
+                   args: ["-u", "CLAUDE_CONFIG_DIR", $claude, "--claude-in-chrome-mcp"]},
+          main: {type: "stdio", command: $bridge, args: []}}
+      | reduce ($m[0].projects // {} | to_entries[]
+                | select((.value.mcpServers // {}) | length > 0)) as $p
+          (.; .projects[$p.key].mcpServers = $p.value.mcpServers)
+    ' "$dir/.claude.json" > "$tmp" && ! cmp -s "$tmp" "$dir/.claude.json" && mv "$tmp" "$dir/.claude.json"
+  rm -f "$tmp"
+}
+
+account_prompt="This session runs on a secondary Claude account, which must not own artifacts, so the built-in Artifact tool is off here. To publish, read or update an artifact, slides and the other typed artifacts included, use the Artifact tool from the MCP server named main (mcp__main__Artifact): it is the same tool, run as the main account. Load the artifact-design skill before writing a page, write the file in your scratchpad, and read an existing artifact through that tool before you update it. From the shell, \`publish-artifact <path>\` publishes one HTML file the same way. Do not create Claude Docs here: say that a new Doc needs a main-account session (\`claude-account 1\`). Browser: this account drives the user's Chrome through the main account, and the Claude in Chrome tools are named mcp__chrome__* here (mcp__chrome__tabs_context_mcp and so on). Wherever instructions or a skill name mcp__claude-in-chrome__*, use the mcp__chrome__* tool of the same name."
+
+launch() {   # launch <n> [claude args]: run Claude Code on an account and come back when it exits
+  local n=$1 dir; shift
+  dir=$(account_dir "$n")
+  if [[ -z $dir ]]; then
+    env -u CLAUDE_CONFIG_DIR CLAUDE_ACCOUNT_DEPTH=0 "$CLAUDE_ACCOUNT_REAL" "$@"
+    return
+  fi
+  sync_account "$dir" || echo "claude-account: could not bring account $n's folder up to date; starting it as it is" >&2
+  # Subcommands (auth, mcp, ...) reject session flags, so a first argument
+  # that is one bare lowercase word gets none; the guard hook still covers
+  # that session.
+  if [[ ${1:-} =~ ^[a-z][a-z-]*$ ]]; then
+    CLAUDE_CONFIG_DIR="$dir" real "$@"
+    return
+  fi
+  # Claude Code keeps only the last --append-system-prompt, so the caller's own
+  # is folded into ours instead of being lost. Our flags go last, because
+  # --disallowedTools takes every argument after it, but before a "--", after
+  # which nothing is a flag.
+  local prompt=$account_prompt before=() after=() seen_end=0
+  while (( $# )); do
+    if [[ $seen_end == 1 ]]; then after+=("$1")
+    elif [[ $1 == -- ]]; then seen_end=1; after+=("$1")
+    elif [[ $1 == --append-system-prompt && $# -ge 2 ]]; then prompt+=$'\n\n'"$2"; shift
+    elif [[ $1 == --append-system-prompt=* ]]; then prompt+=$'\n\n'"${1#*=}"
+    else before+=("$1")
+    fi
+    shift
+  done
+  CLAUDE_CONFIG_DIR="$dir" real ${before[@]+"${before[@]}"} --append-system-prompt "$prompt" --disallowedTools Artifact ${after[@]+"${after[@]}"}
+}
+
+next_account() {   # next_account <tried accounts, space separated>: the untried account that has used least, if any has quota
+  local n best="" best_used=100 here
+  for n in $(accounts); do
+    [[ " $1 " == *" $n "* ]] && continue
+    refresh_usage "$n"
+    here=$(used "$n")
+    (( here < best_used )) && usable "$n" && { best=$n; best_used=$here; }
+  done
+  echo "$best"
+}
+
+run_account() {   # run_account <n> [claude args]: run on an account; move to another account if the session runs out of quota
+  local n=$1 tried status flag session next arg movable=1; shift
+  [[ ${1:-} =~ ^[a-z][a-z-]*$ ]] && movable=0
+  for arg in "$@"; do [[ $arg == -p || $arg == --print ]] && movable=0; done
+  flag=""
+  [[ $movable == 0 || ! -t 0 ]] || flag=$(mktemp /tmp/claude-account-failover.XXXXXX 2>/dev/null) || flag=""
+  if [[ -z $flag ]]; then
+    # Not movable. A flag inherited from an outer session is not ours to write to.
+    unset CLAUDE_ACCOUNT_FAILOVER CLAUDE_ACCOUNT_FAILOVER_OWNER
+    status=0
+    launch "$n" "$@" || status=$?
+    exit "$status"
+  fi
+  trap 'rm -f "$flag"' EXIT
+  trap : INT                                   # Ctrl-C belongs to Claude Code, not to this script
+  export CLAUDE_ACCOUNT_FAILOVER="$flag" CLAUDE_ACCOUNT_FAILOVER_OWNER=$$
+  tried="$n"
+  status=0
+  launch "$n" "$@" || status=$?                # a stopped session exits non-zero; that must not end this script
+  while [[ -s $flag ]]; do
+    session=$(head -n 1 "$flag"); : > "$flag"
+    next=$(next_account "$tried")
+    if [[ -z $next ]]; then
+      echo "claude-account: account $n is out of quota and no other account has any left. Resume later with: claude --resume $session" >&2
+      break
+    fi
+    echo "claude-account: account $n is out of quota; resuming this session on account $next" >&2
+    n=$next; tried+=" $n"
+    status=0
+    launch "$n" --resume "$session" "Continue from where you stopped. The last turn was cut off by a usage limit, and this session has moved to another account." || status=$?
+  done
+  exit "$status"
+}
+
+failover_hook() {   # the StopFailure hook: note the session, then stop the Claude Code that ran out
+  local input session pid=$PPID name hops=0
+  input=$(cat)
+  [[ -z ${CLAUDE_ACCOUNT_DEBUG:-} ]] || echo "hook: flag=${CLAUDE_ACCOUNT_FAILOVER:-unset} parent=$PPID ($(ps -o comm= -p "$PPID" 2>/dev/null)) error=$(jq -r .error <<<"$input")" >> "$CLAUDE_ACCOUNT_DEBUG"
+  [[ -n ${CLAUDE_ACCOUNT_FAILOVER:-} && -f $CLAUDE_ACCOUNT_FAILOVER ]] || exit 0   # not started by claude-account
+  [[ $(jq -r '.error // empty' <<<"$input") == rate_limit ]] || exit 0
+  session=$(jq -r '.session_id // empty' <<<"$input")
+  [[ -n $session ]] || exit 0
+  # Which ancestor is the Claude Code to stop? The one the launcher that owns
+  # the flag started: its parent is that launcher. This holds whatever the
+  # program is called (a native `claude`, or `node` for an npm install), and it
+  # leaves alone a Claude Code that some other program started inside the
+  # session. A launcher from before the owner was recorded is matched by name.
+  local owner=${CLAUDE_ACCOUNT_FAILOVER_OWNER:-} parent found=0
+  while [[ $pid =~ ^[0-9]+$ ]] && (( pid > 1 && hops < 8 )); do
+    parent=$(ps -o ppid= -p "$pid" 2>/dev/null | tr -d ' ')
+    if [[ -n $owner ]]; then
+      [[ $parent == "$owner" ]] && { found=1; break; }
+    else
+      name=$(ps -o comm= -p "$pid" 2>/dev/null)
+      [[ ${name##*/} == claude ]] && { found=1; break; }
+    fi
+    pid=$parent
+    hops=$((hops + 1))
+  done
+  [[ $found == 1 ]] || exit 0
+  echo "$session" > "$CLAUDE_ACCOUNT_FAILOVER"
+  kill -TERM "$pid" 2>/dev/null
+  exit 0
+}
+
+account_of_dir() {   # the account number for a config folder, or nothing
+  local dir=${1%/}
+  [[ $dir == "$home_dir" ]] && { echo 1; return; }
+  [[ $dir =~ ^$HOME/\.claude-([0-9]+)$ ]] && echo "${BASH_REMATCH[1]}"
+  return 0
+}
+
+sign_in() {   # sign_in <n> <add|login n>: sign a secondary account in, in a private browser window
+  local n=$1 again="claude-account $2" dir email other lib
+  dir="$HOME/.claude-$n"
+  lib=$(dirname "$(dirname "$(python3 -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$0")")")/lib
+  echo "Signing in account $n. A private browser window opens: sign in there as the OTHER account,"
+  echo "not the one your normal browser is signed in to. With Google sign-in, pick the other address."
+  echo
+  sync_account "$dir" || true
+  BROWSER="$lib/open-private" CLAUDE_CONFIG_DIR="$dir" real auth login || { echo "claude-account: the sign-in did not finish. Run $again again." >&2; exit 1; }
+  email=$(CLAUDE_CONFIG_DIR="$dir" real auth status 2>/dev/null | jq -r 'select(.loggedIn == true) | .email // empty')
+  [[ -n $email ]] || { echo "claude-account: account $n is not signed in. Run $again again." >&2; exit 1; }
+  for other in $(accounts); do
+    [[ $other == "$n" ]] && continue
+    if [[ $(jq -r '.oauthAccount.emailAddress // empty' "$(account_config "$other")" 2>/dev/null) == "$email" ]]; then
+      CLAUDE_CONFIG_DIR="$dir" real auth logout >/dev/null 2>&1 || true
+      echo "claude-account: that signed in as $email, which is already account $other. Account $n was signed out again." >&2
+      echo "Run $again again and sign in as a different account in the private window." >&2
+      exit 1
+    fi
+  done
+  sync_account "$dir" || true
+  signed_in_as=$email
+}
+
+add_account() {   # sign one more account in as the next free account
+  local n=2 email
+  while jq -e '.oauthAccount.emailAddress' "$HOME/.claude-$n/.claude.json" >/dev/null 2>&1; do n=$((n + 1)); done
+  sign_in "$n" add
+  email=$signed_in_as
+  echo
+  echo "Account $n is $email."
+  echo "Next: connect the connectors this account needs (claude.ai, in a private window signed in as $email),"
+  echo "then run claude-account-doctor."
+}
+
+case ${1:-} in
+  doctor)
+    shift
+    exec "$(dirname "$0")/claude-account-doctor" "$@"
+    ;;
+  real)
+    echo "$CLAUDE_ACCOUNT_REAL"
+    ;;
+  add)
+    add_account
+    ;;
+  login)
+    n=${2:-}
+    [[ $n =~ ^[0-9]+$ && $n -ge 2 && -d $HOME/.claude-$n ]] || { echo "claude-account: login takes the number of a secondary account you already have (see claude-account list). For the home account: claude-account 1 auth login" >&2; exit 2; }
+    sign_in "$n" "login $n"
+    echo
+    echo "Account $n is $signed_in_as."
+    ;;
+  failover-hook)
+    failover_hook
+    ;;
+  list)
+    for n in $(accounts); do refresh_usage "$n"; done
+    for n in $(accounts); do
+      pair=$(usage_cache "$n"); cache=${pair%%|*}
+      email=$(jq -r '.oauthAccount.emailAddress // "?"' "$(account_config "$n")" 2>/dev/null)
+      detail=$(jq -r '[.limits[]? | "\(if .kind == "session" then "5h" elif .kind == "weekly_all" then "7d" else (.scope.model.display_name // .kind) end) \(.percent | floor)%"] | join(", ")' "$cache" 2>/dev/null)
+      printf 'account %s  %-36s used %3s%%  (%s)%s\n' "$n" "$email" "$(used "$n")" "${detail:-no usage data yet}" "$([[ $n == 1 ]] && echo '  home' || { login_ended "$n" && echo "  sign-in ended: claude-account login $n"; } || true)"
+    done
+    echo "auto would pick account $(pick 2>/dev/null) (it leaves the home account at $threshold%)"
+    ;;
+  dirs)
+    for n in $(accounts); do [[ $n == 1 ]] || account_dir "$n"; done
+    ;;
+  auto)
+    shift
+    if [[ -n ${CLAUDE_CONFIG_DIR:-} ]]; then          # inside a session: stay on its account
+      n=$(account_of_dir "$CLAUDE_CONFIG_DIR")
+      [[ -n $n ]] || exec env CLAUDE_ACCOUNT_DEPTH=0 "$CLAUDE_ACCOUNT_REAL" "$@"
+      run_account "$n" "$@"
+    fi
+    if [[ ${1:-} =~ ^[a-z][a-z-]*$ || ${1:-} =~ ^(-v|--version|-h|--help)$ ]]; then   # a subcommand, or a question about claude itself: the home account
+      run_account 1 "$@"
+    fi
+    n=$(pick) || n=1                                  # whatever goes wrong with the pick, Claude Code still starts
+    [[ $n =~ ^[0-9]+$ ]] || n=1
+    [[ $n == 1 ]] || echo "claude-account: account $n (the home account has used $(used 1)%)" >&2
+    run_account "$n" "$@"
+    ;;
+  [0-9]*)
+    n=$1; shift
+    [[ $n =~ ^[0-9]+$ && $n -ge 1 ]] || { echo "claude-account: not an account number: $n" >&2; exit 2; }
+    [[ " $(accounts | tr '\n' ' ')" == *" $n "* ]] || { echo "claude-account: there is no account $n (see claude-account list). Add one with: claude-account add" >&2; exit 2; }
+    run_account "$n" "$@"
+    ;;
+  *)
+    sed -n '2,11p' "$0" | sed 's/^# \{0,1\}//' >&2
+    exit 2
+    ;;
+esac

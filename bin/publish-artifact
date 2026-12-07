@@ -1,0 +1,200 @@
+#!/usr/bin/env bash
+# publish-artifact: publish an HTML page as an artifact owned by the MAIN
+# Claude account, whichever account the calling session is on.
+#
+# A session on a secondary account (any CLAUDE_CONFIG_DIR other than ~/.claude)
+# would own any artifact it publishes itself. This hands the file's path to the main
+# account's own Artifact tool instead, so every artifact has one owner and
+# opens in the one browser login. No model is involved: the script starts
+# Claude Code as an MCP server on the main account (no CLAUDE_CONFIG_DIR) and
+# makes one tool call.
+#
+# The first publish of a file makes a new artifact. Later runs on the same
+# path update that artifact: the URL is remembered per absolute path in
+# ~/.local/state/publish-artifact/urls.json. --url overrides it. An update
+# overwrites the live page with the file; edits made on the page itself are
+# not merged.
+#
+# Nothing is left behind: the server runs in a temporary folder, and that
+# folder and the transcript Claude Code writes for it are removed afterwards.
+#
+# CLAUDE_CODE_ARTIFACT=1 turns the Artifact tool on for the server, where it
+# is off by default. If a release drops that switch, this exits non-zero and
+# prints what the tool said.
+set -euo pipefail
+
+home_account="$HOME/.claude"
+
+usage() {
+  echo "usage: publish-artifact <page.html> [--url URL] [--description TEXT] [--icon WORD] [--no-open]" >&2
+  exit 2
+}
+
+# --guard: a Claude Code PreToolUse hook (settings.json). On a secondary account it
+# blocks the calls that would make that account an owner: a publish with the
+# built-in Artifact tool and the creation of a Claude Doc. It covers every
+# session, however it was started. Exit 2 blocks the call and shows Claude the
+# message. On a secondary account a call the guard cannot read is blocked, not let
+# through. The bridge's tool (mcp__main__Artifact) is not blocked: it runs as
+# the main account.
+if [[ ${1:-} == --guard ]]; then
+  account=${CLAUDE_CONFIG_DIR:-}
+  [[ -n $account && ${account%/} != "$home_account" ]] || exit 0
+  block() {
+    echo "Blocked: this session is on a secondary Claude account, $1" >&2
+    exit 2
+  }
+  verdict=$(jq -r '
+    (.tool_input // {}) as $in
+    | ($in.container | if type == "string" then (fromjson? // {}) else (. // {}) end) as $c
+    | if .tool_name == "Artifact" then
+        (if ($in.action // "publish") == "publish" then "artifact" else "ok" end)
+      elif (.tool_name | startswith("mcp__claude_ai_Claude_Docs__")) then
+        (if ($c | type) == "object" and $c.create != null then "doc"
+         elif (.tool_name | endswith("__create")) and $in.object == "project" then "doc"
+         else "ok" end)
+      else "ok" end' 2>/dev/null) || verdict=unreadable
+  case $verdict in
+    ok) exit 0 ;;
+    artifact) block "which must not own artifacts. Use the Artifact tool from the MCP server named main (mcp__main__Artifact): it is the same tool, run as the main account. Slides and the other typed artifacts go through that tool too. From the shell, publish-artifact <path> publishes one HTML file the same way." ;;
+    doc) block "which must not own Claude Docs. Tell the user that a new Doc needs a main-account session (claude-account 1). Editing an existing Doc is not blocked." ;;
+    *) block "and the guard could not read this call, so it was not let through. Publish pages with: publish-artifact <path>." ;;
+  esac
+fi
+
+file="" url="" description="" icon="page" open_it=1
+while [[ $# -gt 0 ]]; do
+  case $1 in
+    --url) url=${2:-}; shift 2 ;;
+    --description) description=${2:-}; shift 2 ;;
+    --icon) icon=${2:-}; shift 2 ;;
+    --no-open) open_it=0; shift ;;
+    -h|--help) usage ;;
+    -*) echo "publish-artifact: unknown option $1" >&2; usage ;;
+    *) [[ -z $file ]] || usage; file=$1; shift ;;
+  esac
+done
+[[ -n $file ]] || usage
+[[ -f $file ]] || { echo "publish-artifact: no such file: $file" >&2; exit 1; }
+
+file=$(cd "$(dirname "$file")" && pwd -P)/$(basename "$file")
+if [[ -n $url && ! $url =~ ^https://claude\.ai/(code/)?artifact/[A-Za-z0-9-]+ ]]; then
+  echo "publish-artifact: not an artifact URL: $url" >&2
+  exit 1
+fi
+
+# Remembered URLs, minus the entries whose file is gone.
+state_dir=${XDG_STATE_HOME:-$HOME/.local/state}/publish-artifact
+state=$state_dir/urls.json
+mkdir -p "$state_dir"
+[[ -s $state ]] || echo '{}' > "$state"
+while IFS= read -r known; do
+  [[ -z $known || -e $known ]] && continue
+  tmp=$(mktemp) && jq --arg f "$known" 'del(.[$f])' "$state" > "$tmp" && mv "$tmp" "$state"
+done < <(jq -r 'keys[]' "$state")
+if [[ -z $url ]]; then
+  url=$(jq -r --arg f "$file" '.[$f] // empty' "$state")
+fi
+url=${url%%[?#]*}
+
+# The server runs in its own temporary folder. Claude Code names the
+# transcript folder after that path, so both are removed on the way out.
+work=$(mktemp -d /tmp/pa.XXXXXX)
+work=$(cd "$work" && pwd -P)
+transcripts="$HOME/.claude/projects/${work//[^A-Za-z0-9]/-}"
+cleanup() {
+  rm -rf "$work"
+  [[ $transcripts == */-private-tmp-pa-* || $transcripts == */-tmp-pa-* ]] && rm -rf "$transcripts"
+  return 0
+}
+trap cleanup EXIT
+
+# One MCP exchange with the main account's Claude Code: initialize, then a
+# single Artifact call. Prints {"ok": bool, "url": ..., "updated": ..., "text": ...}.
+rpc='
+import json, os, select, subprocess, sys, time
+file, url, icon, description = sys.argv[1:5]
+args = {"file_path": file}
+if url:
+    args.update(url=url, force=True)   # the file replaces the live page
+else:
+    args["icon"] = icon
+    if description:
+        args["description"] = description
+env = dict(os.environ)
+env.pop("CLAUDE_CONFIG_DIR", None)
+env.update(CLAUDE_CODE_ARTIFACT="1", CLAUDE_CODE_ARTIFACT_AUTO_OPEN="0")
+p = subprocess.Popen([os.environ.get("CLAUDE_ACCOUNT_REAL") or "claude", "mcp", "serve"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                     stderr=subprocess.PIPE, env=env, text=True)
+def send(msg):
+    p.stdin.write(json.dumps(msg) + "\n"); p.stdin.flush()
+def reply(want, seconds):
+    end = time.time() + seconds
+    while time.time() < end and p.poll() is None:
+        if select.select([p.stdout], [], [], 1)[0]:
+            try:
+                msg = json.loads(p.stdout.readline())
+            except ValueError:
+                continue
+            if msg.get("id") == want:
+                return msg
+    return None
+out = {"ok": False, "text": ""}
+try:
+    send({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18",
+          "capabilities": {}, "clientInfo": {"name": "publish-artifact", "version": "2"}}})
+    if reply(1, 60) is None:
+        out["text"] = "Claude Code did not start as an MCP server: " + (p.stderr.read()[-400:] if p.poll() is not None else "no answer in 60 s")
+    else:
+        send({"jsonrpc": "2.0", "method": "notifications/initialized"})
+        send({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "Artifact", "arguments": args}})
+        msg = reply(2, 300)
+        if msg is None:
+            out["text"] = "no answer from the Artifact tool in 5 minutes"
+        elif "error" in msg:
+            out["text"] = str(msg["error"].get("message", msg["error"]))
+        else:
+            res = msg.get("result", {})
+            text = "".join(c.get("text", "") for c in res.get("content", []) if c.get("type") == "text")
+            out["text"] = text
+            if not res.get("isError"):
+                try:
+                    data = json.loads(text)
+                except ValueError:
+                    data = {}
+                # the tool answers for this file with the artifact it wrote
+                if data.get("url") and data.get("path") == file:
+                    out.update(ok=True, url=data["url"], updated=bool(data.get("updated")), text="")
+finally:
+    try:
+        p.stdin.close(); p.wait(timeout=5)
+    except Exception:
+        p.kill()
+print(json.dumps(out))
+'
+# The real Claude Code, not the `claude` stand-in that sits in front of it on PATH.
+CLAUDE_ACCOUNT_REAL=${CLAUDE_ACCOUNT_REAL:-$("$(dirname "$0")/claude-account" real 2>/dev/null || command -v claude)}
+export CLAUDE_ACCOUNT_REAL
+result=$(cd "$work" && python3 -I -c "$rpc" "$file" "$url" "$icon" "$description") || result='{"ok":false,"text":"the publish helper failed to run"}'
+
+if [[ $(jq -r '.ok' <<<"$result") != true ]]; then
+  echo "publish-artifact: not published. The main account's Artifact tool said:" >&2
+  jq -r '.text' <<<"$result" | head -c 1200 >&2
+  echo >&2
+  exit 1
+fi
+published=$(jq -r '.url' <<<"$result")
+published=${published%%[?#]*}
+if [[ -n $url && $published != "$url" ]]; then
+  echo "publish-artifact: warning: asked to update $url, but the page went to $published" >&2
+fi
+
+tmp=$(mktemp) && jq --arg f "$file" --arg u "$published" '.[$f] = $u' "$state" > "$tmp" && mv "$tmp" "$state"
+echo "$published"
+if [[ $open_it == 1 ]]; then
+  if [[ -x $HOME/bin/open-tab ]]; then
+    "$HOME/bin/open-tab" "$published" >/dev/null
+  else
+    open "$published"
+  fi
+fi

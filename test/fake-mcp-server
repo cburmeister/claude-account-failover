@@ -1,0 +1,104 @@
+#!/usr/bin/env python3
+"""fake-mcp-server: answers like `claude mcp serve` does for the Artifact tool, for the tests.
+
+It keeps what the real server keeps (artifacts, their versions and files, in
+$FAKE_STATE) and forgets what the real server forgets (what this process has
+read). It refuses the same things: a publish that names `root`, an update the
+caller has not been shown, and a file replaced without having been seen.
+"""
+import hashlib, json, os, sys
+
+STATE = os.path.join(os.environ["FAKE_STATE"], "artifacts.json")
+TOOLS = ["Artifact", "ArtifactComments", "ArtifactData", "Bash", "Read"]
+
+
+def load():
+    try:
+        return json.load(open(STATE))
+    except (OSError, ValueError):
+        return {}
+
+
+def sha(path):
+    return hashlib.sha256(open(path, "rb").read()).hexdigest()
+
+
+def artifact(args):
+    arts = load()
+    action = args.get("action", "publish")
+    url = args.get("url")
+    if action == "list" and args.get("scope") == "files":
+        a = arts.get(url)
+        if not a:
+            return True, "not an artifact URL: %s" % url
+        return False, json.dumps({"file_list": {"url": url, "ver": a["version"], "files": [{"path": p, "sha256": h} for p, h in a["files"].items()]}})
+    if action == "list":
+        return False, json.dumps({"artifacts": [{"url": u} for u in arts]})
+    if action == "read":
+        a = arts.get(url)
+        if not a:
+            return True, "not an artifact URL: %s" % url
+        return False, json.dumps({"read": {"code": 200, "result": "[Artifact x (version %s) — owned by you, private]" % a["version"]}})
+    if action != "publish":
+        return True, "unknown action"
+    if "root" in args:
+        return True, "root: could not verify the publish base is unchanged since approval — retry the publish"
+    path = args.get("file_path", "")
+    full = path if os.path.isabs(path) else os.path.join(os.getcwd(), path)
+    if not os.path.isfile(full):
+        return True, "Tool Artifact input is invalid: File not found: %s" % full
+    served = {("index.html" if os.path.isabs(path) else path): full}
+    for name, source in (args.get("files") or {}).items():
+        source_full = source if os.path.isabs(source) else os.path.join(os.getcwd(), source)
+        if not os.path.isfile(source_full):
+            return True, "Tool Artifact input is invalid: File not found: %s" % source_full
+        served[name] = source_full
+    if url:
+        a = arts.get(url)
+        if not a:
+            return True, "Tool Artifact input is invalid: not an artifact URL: %s" % url
+        if not args.get("force"):
+            return True, "You haven't viewed the latest version of this artifact (the content host is serving version %s), so nothing was published." % a["version"]
+        unread = [p for p in served if p in a["files"] and p != "index.html" and p not in (args.get("overwrite_unread") or [])]
+        if unread:
+            lines = "".join('- "%s"\n  now: sha256 %s, 1 bytes\n' % (p, a["files"][p]) for p in unread)
+            return True, "Nothing was published or removed: this publish touches files whose published content is not what you last saw.\n\nAlready published, and not read as published or listed by you in this session:\n" + lines
+        updated = True
+    else:
+        url = "https://claude.ai/artifact/Fake%04d" % (len(arts) + 1)
+        a = arts[url] = {"version": "0", "files": {}}
+        updated = False
+    a["version"] = "%d-ab" % (int(a["version"].split("-")[0]) + 1)
+    written = []
+    for name, source in served.items():
+        a["files"][name] = sha(source)
+        written.append({"path": name, "sha256": a["files"][name]})
+    json.dump(arts, open(STATE, "w"))
+    out = {"url": url, "path": full, "version": a["version"], "updated": updated, "files_written": written, "forced": bool(args.get("force")), "overwrote": args.get("overwrite_unread") or []}
+    if not updated:
+        out["owned"] = True
+    return False, json.dumps(out)
+
+
+for line in sys.stdin:
+    try:
+        msg = json.loads(line)
+    except ValueError:
+        continue
+    if "id" not in msg:
+        continue
+    method, params = msg.get("method"), msg.get("params") or {}
+    if method == "initialize":
+        result = {"protocolVersion": "2025-06-18", "capabilities": {"tools": {}}, "serverInfo": {"name": "fake", "version": "0"}}
+    elif method == "tools/list":
+        result = {"tools": [{"name": n, "inputSchema": {"type": "object"}} for n in TOOLS]}
+    elif method == "tools/call":
+        if params.get("name") == "Artifact":
+            is_error, text = artifact(params.get("arguments") or {})
+        else:
+            is_error, text = False, "ran %s" % params.get("name")
+        result = {"content": [{"type": "text", "text": text}], "isError": is_error}
+    else:
+        result = {}
+    sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": result}) + "\n")
+    sys.stdout.flush()

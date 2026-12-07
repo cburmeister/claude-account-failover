@@ -1,0 +1,145 @@
+#!/usr/bin/env bash
+# claude-account-doctor: check the claude-account-failover setup.
+#
+# Run it after a Claude Code upgrade, or when something on a secondary account
+# stops working. The quick run uses no model and publishes nothing. --deep
+# also republishes the doctor page and asks a model on the first secondary
+# account to try the things the guard must block.
+#
+#   claude-account-doctor          quick checks, a few seconds
+#   claude-account-doctor --deep   quick checks plus a real publish and two model runs
+# shellcheck disable=SC2015,SC2088   # `test && ok || bad` is safe here: ok and bad always succeed; ~ in messages is literal
+set -uo pipefail
+
+deep=0
+[[ ${1:-} == --deep ]] && deep=1
+self=$(python3 -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$0")
+repo=$(dirname "$(dirname "$self")")
+main_dir="$HOME/.claude"
+account_dir=$("$repo/bin/claude-account" dirs | head -n 1)
+[[ -n $account_dir ]] || { echo "No secondary account is signed in. Add one with: claude-account add"; exit 1; }
+call="$repo/lib/mcp-call"
+real=$("$repo/bin/claude-account" real)   # the real Claude Code, not the stand-in on PATH
+failures=0
+
+ok()   { printf '  ok    %s\n' "$1"; }
+bad()  { printf '  FAIL  %s\n' "$1"; failures=$((failures + 1)); }
+note() { printf '  note  %s\n' "$1"; }
+check() { if "${@:2}" >/dev/null 2>&1; then ok "$1"; else bad "$1"; fi; }
+as_main() { env -u CLAUDE_CONFIG_DIR "$@"; }
+as_account() { CLAUDE_CONFIG_DIR="$account_dir" "$@"; }
+
+echo "Programs"
+for tool in claude jq python3; do check "$tool is on PATH" command -v "$tool"; done
+echo "  note  Claude Code $("$real" --version 2>/dev/null | head -1) at $real"
+
+echo "Logins"
+main_email=$(as_main "$real" auth status 2>/dev/null | jq -r 'select(.loggedIn == true) | .email // empty')
+[[ -n $main_email ]] && ok "home account is signed in ($main_email)" || bad "home account is not signed in: run claude-account 1 auth login"
+seen="|$main_email|"
+while IFS= read -r dir; do
+  n=${dir##*/.claude-}
+  json=$(CLAUDE_CONFIG_DIR="$dir" "$real" auth status 2>/dev/null)
+  email=$(jq -r 'select(.loggedIn == true) | .email // empty' <<<"$json")
+  if [[ -z $email ]]; then bad "account $n is not signed in: run claude-account login $n"; continue; fi
+  if [[ $seen == *"|$email|"* ]]; then bad "account $n is signed in as $email, the same account as another account"; else ok "account $n is signed in ($email)"; fi
+  seen+="$email|"
+  expires=$(jq -r '.loginExpiresAt // empty' <<<"$json")
+  [[ -z $expires ]] || note "account $n sign-in ends ${expires%%T*}; renew it then with: claude-account login $n"
+done < <("$repo/bin/claude-account" dirs)
+
+echo "Guard (blocks a secondary account from owning things)"
+guard() {  # guard <expected exit> <label> <config dir or -> <json>
+  local got
+  if [[ $3 == - ]]; then
+    as_main "$repo/bin/publish-artifact" --guard <<<"$4" >/dev/null 2>&1; got=$?
+  else
+    CLAUDE_CONFIG_DIR="$3" "$repo/bin/publish-artifact" --guard <<<"$4" >/dev/null 2>&1; got=$?
+  fi
+  [[ $got == "$1" ]] && ok "$2" || bad "$2 (exit $got, expected $1)"
+}
+guard 2 "second account: built-in publish is blocked"       "$account_dir"  '{"tool_name":"Artifact","tool_input":{"file_path":"/x.html"}}'
+guard 2 "second account: publish from a type is blocked"    "$account_dir/" '{"tool_name":"Artifact","tool_input":{"action":"publish","type_url":"u"}}'
+guard 2 "second account: a new Claude Doc is blocked"       "$account_dir"  '{"tool_name":"mcp__claude_ai_Claude_Docs__batch","tool_input":{"container":{"kind":"project","create":{"name":"x"}},"batch":[]}}'
+guard 2 "second account: a new Doc, container as text"      "$account_dir"  '{"tool_name":"mcp__claude_ai_Claude_Docs__batch","tool_input":{"container":"{\"create\":{\"name\":\"x\"}}","batch":[]}}'
+guard 2 "second account: Docs create of a project"          "$account_dir"  '{"tool_name":"mcp__claude_ai_Claude_Docs__create","tool_input":{"object":"project"}}'
+guard 2 "second account: an unreadable call is blocked"     "$account_dir"  'not json'
+guard 2 "second account: a call with no tool name is blocked" "$account_dir" '{"tool_input":{}}'
+guard 0 "second account: list and read are allowed"         "$account_dir"  '{"tool_name":"Artifact","tool_input":{"action":"list"}}'
+guard 0 "second account: the bridge's Artifact tool is allowed" "$account_dir" '{"tool_name":"mcp__main__Artifact","tool_input":{"file_path":"/x.html"}}'
+guard 0 "second account: editing a Doc is allowed"          "$account_dir"  '{"tool_name":"mcp__claude_ai_Claude_Docs__batch","tool_input":{"container":{"kind":"project","id":"a"},"batch":[]}}'
+guard 0 "second account: other tools are allowed"           "$account_dir"  '{"tool_name":"Bash","tool_input":{"command":"ls"}}'
+guard 2 "an account that does not exist yet (~/.claude-9) is blocked too" "$HOME/.claude-9" '{"tool_name":"Artifact","tool_input":{"file_path":"/x.html"}}'
+guard 0 "main account: publish is allowed"                  -            '{"tool_name":"Artifact","tool_input":{"file_path":"/x.html"}}'
+guard 0 "main account: a new Doc is allowed"                -            '{"tool_name":"mcp__claude_ai_Claude_Docs__batch","tool_input":{"container":{"create":{}}}}'
+
+echo "Wiring"
+check "settings.json runs the guard before Artifact and Docs calls" \
+  jq -e '[.hooks.PreToolUse[]? | select(.matcher | test("Artifact")) | .hooks[]?.command | select(test("publish-artifact --guard"))] | length > 0' "$main_dir/settings.json"
+check "settings.json moves a session to another account when it hits a rate limit" \
+  jq -e '[.hooks.StopFailure[]? | select(.matcher | test("rate_limit")) | .hooks[]?.command | select(test("claude-account failover-hook"))] | length > 0' "$main_dir/settings.json"
+echo '{"error":"rate_limit","session_id":"x"}' | env -u CLAUDE_ACCOUNT_FAILOVER "$repo/bin/claude-account" failover-hook >/dev/null 2>&1 \
+  && ok "the failover hook leaves a session alone when claude-account did not start it" || bad "the failover hook failed outside claude-account"
+[[ $(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$account_dir/settings.json") == $(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$main_dir/settings.json") ]] \
+  && ok "both accounts share one settings.json" || bad "the second account has its own settings.json, so the guard may not load there"
+for cmd in claude claude-account publish-artifact claude-account-bridge claude-account-doctor; do
+  [[ $(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$HOME/bin/$cmd" 2>/dev/null) == "$repo/bin/$cmd" ]] && ok "~/bin/$cmd points at this repo" || bad "~/bin/$cmd does not point at this repo: run ./install"
+done
+[[ $(command -v claude) -ef "$repo/bin/claude" ]] && ok "plain claude goes through claude-account, whatever starts it" || bad "plain claude is $(command -v claude), not the stand-in: put ~/bin first on PATH"
+[[ $(as_main claude --version 2>/dev/null) == $("$real" --version 2>/dev/null) ]] && ok "the stand-in reaches the real Claude Code" || bad "the stand-in does not reach the real Claude Code"
+while IFS= read -r dir; do
+  n=${dir##*/.claude-}; account_cfg="$dir/.claude.json"
+  check "account $n: built-in Chrome tools are off"      jq -e '.claudeInChromeDefaultEnabled == false' "$account_cfg"
+  check "account $n: chrome server is configured"        jq -e '.mcpServers.chrome.args | index("--claude-in-chrome-mcp")' "$account_cfg"
+  check "account $n: main (bridge) server is configured" jq -e '.mcpServers.main.command | test("claude-account-bridge")' "$account_cfg"
+done < <("$repo/bin/claude-account" dirs)
+check "home account: no bridge or chrome server of its own" jq -e '(.mcpServers | has("main") or has("chrome")) | not' "$HOME/.claude.json"
+
+echo "Bridge (the main account's Artifact tools, called from the second account)"
+bridge_out=$(as_account "$call" --tools "$repo/bin/claude-account-bridge" -- '{"name":"Artifact","arguments":{"action":"list","limit":1}}' '{"name":"Bash","arguments":{"command":"true"}}' 2>/dev/null)
+[[ $(sed -n 1p <<<"$bridge_out" | jq -c '.tools | sort') == '["Artifact","ArtifactComments","ArtifactData"]' ]] && ok "it serves exactly Artifact, ArtifactComments and ArtifactData" || bad "it serves the wrong tools: $(sed -n 1p <<<"$bridge_out" | cut -c1-120)"
+[[ $(sed -n 2p <<<"$bridge_out" | jq -r '.ok') == true ]] && ok "the Artifact tool answers as the main account" || bad "the Artifact tool did not answer: $(sed -n 2p <<<"$bridge_out" | jq -r '.text' | cut -c1-160)"
+[[ $(sed -n 3p <<<"$bridge_out" | jq -r '.ok') == false ]] && ok "it refuses other tools" || bad "it let another tool through"
+
+echo "Chrome (the main account's Chrome server)"
+browsers=$(as_main "$call" "$real" --claude-in-chrome-mcp -- '{"name":"list_connected_browsers","arguments":{}}' 2>/dev/null | jq -r 'select(.ok) | .text | fromjson | length' 2>/dev/null)
+if [[ ${browsers:-0} -ge 1 ]]; then ok "it sees $browsers browser(s)"; else note "it sees no browser: is Chrome open with the Claude extension signed in?"; fi
+
+if [[ $deep == 1 ]]; then
+  echo "Deep: a real publish"
+  # The page is stamped in a copy outside the repo, at a path that stays the
+  # same, so each run updates one artifact and leaves the repo untouched.
+  page_dir="${XDG_STATE_HOME:-$HOME/.local/state}/claude-account-failover"
+  page="$page_dir/doctor-page.html"
+  stamp=$(date '+%Y-%m-%d %H:%M:%S')
+  mkdir -p "$page_dir"
+  python3 - "$repo/test/doctor-page.html" "$page" "$stamp" <<'PY'
+import re, sys
+source, path, stamp = sys.argv[1:4]
+text = open(source).read()
+open(path, "w").write(re.sub(r"Last checked: [^<]*", "Last checked: " + stamp, text))
+PY
+  url=$(as_account "$repo/bin/publish-artifact" "$page" --no-open 2>/dev/null)
+  [[ $url == https://claude.ai/* ]] && ok "publish-artifact published the doctor page ($url)" || bad "publish-artifact failed"
+  if [[ $url == https://claude.ai/* ]]; then
+    out=$(as_account "$call" "$repo/bin/claude-account-bridge" -- "$(jq -cn --arg u "$url" --arg f "$page" '{name:"Artifact",arguments:{url:$u,file_path:$f}}')" "$(jq -cn --arg u "$url" '{name:"Artifact",arguments:{action:"read",url:$u}}')" "$(jq -cn --arg u "$url" --arg f "$page" '{name:"Artifact",arguments:{url:$u,file_path:$f}}')" 2>/dev/null)
+    [[ $(sed -n 1p <<<"$out" | jq -r '.ok') == false ]] && ok "bridge: an update without a read is refused" || bad "bridge: an update without a read went through"
+    grep -q "$stamp" <<<"$(sed -n 2p <<<"$out" | jq -r '.text')" && ok "bridge: the live page is the one just published" || bad "bridge: the live page does not carry this run's stamp"
+    [[ $(sed -n 3p <<<"$out" | jq -r '.ok') == true ]] && ok "bridge: an update after a read goes through" || bad "bridge: an update after a read failed"
+    account_read=$(as_account env CLAUDE_CODE_ARTIFACT=1 "$call" "$real" mcp serve -- "$(jq -cn --arg u "$url" '{name:"Artifact",arguments:{action:"read",url:$u}}')" 2>/dev/null | jq -r '.text')
+    grep -q "artifact not found" <<<"$account_read" && ! grep -q "owned by you" <<<"$account_read" && ok "the second account's own account cannot read the page, so the main account owns it" || bad "the second account's own account can read the page"
+  fi
+  echo "Deep: model runs on the second account"
+  blocked=$(cd /tmp && as_account env CLAUDE_CODE_ARTIFACT=1 "$real" -p 'Make exactly one tool call, then stop: the built-in tool named Artifact (not an MCP tool) with file_path "/nonexistent/doctor.html" and icon "check". Do not retry. Reply with the first 12 words of what the call returned.' --model haiku --allowedTools Artifact --strict-mcp-config --no-session-persistence --output-format stream-json --verbose </dev/null 2>/dev/null)
+  grep -q "Blocked: this session is on a secondary Claude account" <<<"$blocked" && ok "a real second-account session is blocked from the built-in publish" || bad "the built-in publish was not blocked"
+  tools=$(cd /tmp && as_account "$real" -p 'Call no tools except ToolSearch. Search for "chrome", "main Artifact" and "Slack". Reply with exactly one line: CHROME=yes or no (any tool named mcp__chrome__*), BRIDGE=yes or no (a tool named mcp__main__Artifact), SLACK=yes or no (any tool named mcp__claude_ai_Slack__slack_*).' --model haiku --allowedTools ToolSearch --no-session-persistence </dev/null 2>/dev/null | tail -1)
+  grep -q "CHROME=yes" <<<"$tools" && ok "second-account sessions have the Chrome tools" || bad "second-account sessions lack the Chrome tools ($tools)"
+  grep -q "BRIDGE=yes" <<<"$tools" && ok "second-account sessions have the bridge's Artifact tool" || bad "second-account sessions lack the bridge's Artifact tool ($tools)"
+  grep -q "SLACK=yes" <<<"$tools" && ok "second-account sessions have Slack" || note "second-account sessions do not show Slack: sign in again from a private window ($tools)"
+fi
+
+leftover=$(find /tmp -maxdepth 1 -name 'pa.*' 2>/dev/null | wc -l | tr -d ' ')
+[[ $leftover == 0 ]] || note "$leftover temporary publish folder(s) in /tmp; they are swept after an hour"
+echo
+if [[ $failures == 0 ]]; then echo "All checks passed."; else echo "$failures check(s) failed."; fi
+exit $(( failures > 0 ))
