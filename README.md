@@ -207,6 +207,15 @@ started with `CLAUDE_CONFIG_DIR` set by hand can own artifacts again.
 - Remote Control sessions belong to the account that started them.
 - A first argument that is one bare lowercase word is taken as a subcommand,
   so `claude hello` goes to the home account with no account picked.
+- In tmux, the pane's process is `bash`, not `claude`. The launcher stays in
+  front of Claude Code for the whole session, and tmux names a pane after the
+  leader of its foreground process group. A format or a plugin that matches
+  `pane_current_command` against `claude` stops matching. Match `bash` too,
+  together with the pane title, which Claude Code starts with `✳ `:
+
+  ```tmux
+  set -g automatic-rename-format '#{?#{&&:#{m/r:^(claude|bash)$,#{pane_current_command}},#{m:✳ *,#{pane_title}}},#{s/✳ //:pane_title},#{pane_current_command}}'
+  ```
 - macOS only: the logins are read from the Keychain.
 - Tested with Claude Code installed as a native program. An npm install runs
   as `node`; the failover finds Claude Code by its parent, not its name, but
