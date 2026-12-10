@@ -8,7 +8,11 @@ R=$PWD
 T=$(mktemp -d /tmp/accounts-test.XXXXXX); T=$(cd "$T" && pwd -P)
 trap 'rm -rf "$T"' EXIT
 mkdir -p "$T/home/.claude" "$T/home/bin" "$T/real" "$T/tools" "$T/state" "$T/tmp" "$T/work"
-for tool in jq python3; do ln -s "$(command -v $tool)" "$T/tools/$tool"; done
+ln -s "$(command -v jq)" "$T/tools/jq"
+# The interpreter itself, not `command -v python3`: that can be a version manager's
+# stand-in (asdf, pyenv), which does not run on the bare PATH and HOME the tests use.
+python=$(python3 -c 'import sys; print(sys.executable)') || { echo "test/run.sh: python3 is on PATH but does not run. Fix that first." >&2; exit 1; }
+ln -s "$python" "$T/tools/python3"
 printf '#!/bin/sh\nexit 1\n' > "$T/tools/curl"                                                                                      # no network
 # shellcheck disable=SC2016   # the fake Keychain's own variables, written literally
 printf '#!/bin/sh\n# a Keychain that holds only what a test puts in $FAKE_STATE/keychain\nwhile [ $# -gt 0 ]; do [ "$1" = -s ] && { [ -f "$FAKE_STATE/keychain/$2" ] && cat "$FAKE_STATE/keychain/$2" && exit 0; exit 1; }; shift; done; exit 1\n' > "$T/tools/security"
