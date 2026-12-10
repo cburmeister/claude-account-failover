@@ -362,14 +362,55 @@ case ${1:-} in
     failover_hook
     ;;
   list)
+    # One row per account, one column per limit: 5h, 7d, then each model limit
+    # any account has. USED is the highest of them, as auto sees it; RESETS is
+    # when that limit resets. The row auto would start on is marked.
     for n in $(accounts); do refresh_usage "$n"; done
+    picked=$(pick 2>/dev/null)
+    label='def limit_name: if .kind == "session" then "5h" elif .kind == "weekly_all" then "7d" else (.scope.model.display_name // .kind) end;'
+    cols=(5h 7d)
+    width=7
+    for n in $(accounts); do
+      email=$(jq -r '.oauthAccount.emailAddress // "?"' "$(account_config "$n")" 2>/dev/null)
+      [[ $n == 1 ]] && email+=" (home)"
+      (( ${#email} > width )) && width=${#email}
+      pair=$(usage_cache "$n")
+      while IFS= read -r col; do
+        [[ -z $col || "|$(printf '%s|' "${cols[@]}")" == *"|$col|"* ]] || cols+=("$col")
+      done < <(jq -r "$label"' .limits[]? | limit_name' "${pair%%|*}" 2>/dev/null)
+    done
+    widths=()
+    for col in "${cols[@]}"; do widths+=("$(( ${#col} > 4 ? ${#col} : 4 ))"); done
+    printf '  %-2s %-*s' '#' "$width" ACCOUNT
+    for i in "${!cols[@]}"; do printf '  %*s' "${widths[i]}" "$(printf '%s' "${cols[i]}" | tr '[:lower:]' '[:upper:]')"; done
+    printf '  %4s  %s\n' USED RESETS
     for n in $(accounts); do
       pair=$(usage_cache "$n"); cache=${pair%%|*}
       email=$(jq -r '.oauthAccount.emailAddress // "?"' "$(account_config "$n")" 2>/dev/null)
-      detail=$(jq -r '[.limits[]? | "\(if .kind == "session" then "5h" elif .kind == "weekly_all" then "7d" else (.scope.model.display_name // .kind) end) \(.percent | floor)%"] | join(", ")' "$cache" 2>/dev/null)
-      printf 'account %s  %-36s used %3s%%  (%s)%s\n' "$n" "$email" "$(used "$n")" "${detail:-no usage data yet}" "$([[ $n == 1 ]] && echo '  home' || { login_ended "$n" && echo "  sign-in ended: claude-account login $n"; } || true)"
+      [[ $n == 1 ]] && email+=" (home)"
+      cells=()
+      IFS=$'\t' read -r -a cells < <(jq -r "$label"'
+        def epoch: try (sub("\\.[0-9]+"; "") | sub("\\+00:00$"; "Z") | fromdateiso8601) catch null;
+        def until($t): (($t - now) / 60 | floor) as $m
+          | if $m >= 1440 then "\($m / 1440 | floor)d \($m % 1440 / 60 | floor)h"
+            elif $m >= 60 then "\($m / 60 | floor)h \($m % 60)m" else "\($m)m" end;
+        [.limits[]?] as $limits
+        | ([$limits[] | . + {t: (.resets_at | epoch)} | select(.t == null or .t > now)] | max_by(.percent) | .t) as $t
+        | [(if $t then ($t + 30 | strflocaltime("%a %H:%M")) + " (in " + until($t) + ")" else "-" end)]
+          + [$ARGS.positional[] as $col | [$limits[] | select(limit_name == $col)][0] | if . then "\(.percent | floor)%" else "-" end]
+        | @tsv' "$cache" --args "${cols[@]}" 2>/dev/null) || true
+      note=""
+      (( ${#cells[@]} )) || note="  no usage data yet"
+      [[ $n == 1 ]] || ! login_ended "$n" || note+="  sign-in ended: claude-account login $n"
+      printf '%s %-2s %-*s' "$([[ $n == "$picked" ]] && echo '*' || echo ' ')" "$n" "$width" "$email"
+      for i in "${!cols[@]}"; do printf '  %*s' "${widths[i]}" "${cells[i + 1]:--}"; done
+      printf '  %4s  %s%s\n' "$(used "$n")%" "${cells[0]:--}" "$note"
     done
-    echo "auto would pick account $(pick 2>/dev/null) (it leaves the home account at $threshold%)"
+    if (( $(used 1) < threshold )); then why="the home account is under $threshold%"
+    elif [[ $picked != 1 ]]; then why="the home account is at $threshold% or more"
+    else why="the home account is at $threshold% or more, and no other account has used less"
+    fi
+    printf '\n* auto picks account %s: %s.\n' "$picked" "$why"
     ;;
   dirs)
     for n in $(accounts); do [[ $n == 1 ]] || account_dir "$n"; done
