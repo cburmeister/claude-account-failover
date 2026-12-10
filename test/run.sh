@@ -103,7 +103,10 @@ chk pick-ignores-reset   "$(where claude -p hi)" "account=1"
 usage 1 90; usage 2 20; usage 3 50; login_ends 2 -60                                       # account 2 has the most left, but its sign-in is over
 chk pick-skips-ended     "$(where claude -p hi)" "account=3"
 has pick-says-ended      "$(claude -p hi 2>&1 >/dev/null)" "account 2 is passed by: its sign-in has ended. Renew it with: claude-account login 2"
-has list-says-ended      "$(claude-account list | grep '^account 2')" "sign-in ended: claude-account login 2"
+has list-says-ended      "$(claude-account list | grep '^. 2 ')" "sign-in ended: claude-account login 2"
+has list-marks-the-pick  "$(claude-account list | grep '^\* [0-9]')" "third@example.com"
+has list-shows-reset     "$(claude-account list | grep '^. 1 ')" "90%  $(date -r 4070908830 '+%a %H:%M') (in "
+has list-says-why        "$(claude-account list | tail -n 1)" "* auto picks account 3: the home account is at 85% or more."
 login_ends 2 86400
 chk pick-login-still-on  "$(where claude -p hi)" "account=2"
 login_ends 2 forget; usage 2 40; usage 3 5
@@ -113,7 +116,13 @@ chk pick-no-such-account "$(claude-account 9 -p hi >/dev/null 2>&1; echo $?)" 2
 chk pick-no-folder-made  "$([ -e "$HOME/.claude-9" ] && echo made)" ""
 chk pick-stays-on-account   "$(CLAUDE_CONFIG_DIR=$HOME/.claude-2 where claude -p hi)" "account=2"
 chk pick-account-subcommand "$(CLAUDE_CONFIG_DIR=$HOME/.claude-2 claude auth status | jq -r .email)" "second@example.com"
-chk list-shows-accounts     "$(claude-account list | grep -c '^account ')" 3
+chk list-shows-accounts     "$(claude-account list | grep -c '^. [0-9]')" 3
+has list-names-limits       "$(claude-account list | head -n 1)" "    5H    7D  USED  RESETS"
+printf '{"limits":[{"kind":"session","percent":7,"resets_at":null},{"kind":"weekly_scoped","percent":60,"resets_at":"2099-01-01T00:00:00+00:00","scope":{"model":{"display_name":"Fable"}}}]}' > "$TMPDIR/claude-statusline-usage$(suffix 3).json"
+has list-model-column       "$(claude-account list | head -n 1)" "    5H    7D  FABLE  USED  RESETS"
+has list-model-cells        "$(claude-account list | grep '^. 3 ')" "    7%     -    60%   60%  "
+has list-model-blank        "$(claude-account list | grep '^. 2 ')" "     -   40%      -   40%  "
+usage 3 5
 chk dirs-are-extra-accounts "$(claude-account dirs | wc -l | tr -d ' ')" 2
 
 # --- what a secondary account gets -----------------------------------------------------
