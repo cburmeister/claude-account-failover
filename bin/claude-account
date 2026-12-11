@@ -188,7 +188,7 @@ sync_account() {   # link the home account's folder into a secondary account and
   rm -f "$tmp"
 }
 
-account_prompt="This session runs on a secondary Claude account, which must not own artifacts, so the built-in Artifact tool is off here. To publish, read or update an artifact, slides and the other typed artifacts included, use the Artifact tool from the MCP server named main (mcp__main__Artifact): it is the same tool, run as the main account. Load the artifact-design skill before writing a page, write the file in your scratchpad, and read an existing artifact through that tool before you update it. From the shell, \`publish-artifact <path>\` publishes one HTML file the same way. Do not create Claude Docs here: say that a new Doc needs a main-account session (\`claude-account 1\`). Browser: this account drives the user's Chrome through the main account, and the Claude in Chrome tools are named mcp__chrome__* here (mcp__chrome__tabs_context_mcp and so on). Wherever instructions or a skill name mcp__claude-in-chrome__*, use the mcp__chrome__* tool of the same name."
+account_prompt="This session runs on a secondary Claude account, which must not own artifacts, so the built-in Artifact tool is off here. To publish, read or update an artifact, slides and the other typed artifacts included, use the Artifact tool from the MCP server named main (mcp__main__Artifact): it is the same tool, run as the main account. Load the artifact-design skill before writing a page, write the file in your scratchpad, and read an existing artifact through that tool before you update it. From the shell, \`publish-artifact <path>\` publishes one HTML file the same way. Deleting an artifact, writing its data and replying to or resolving its comments are blocked here: say they need a main-account session (\`claude-account 1\`). Do not create Claude Docs here: say that a new Doc needs a main-account session (\`claude-account 1\`). Browser: this account drives the user's Chrome through the main account, and the Claude in Chrome tools are named mcp__chrome__* here (mcp__chrome__tabs_context_mcp and so on). Wherever instructions or a skill name mcp__claude-in-chrome__*, use the mcp__chrome__* tool of the same name."
 
 launch() {   # launch <n> [claude args]: run Claude Code on an account and come back when it exits
   local n=$1 dir; shift
@@ -219,7 +219,12 @@ launch() {   # launch <n> [claude args]: run Claude Code on an account and come 
     fi
     shift
   done
-  CLAUDE_CONFIG_DIR="$dir" real ${before[@]+"${before[@]}"} --append-system-prompt "$prompt" --disallowedTools Artifact ${after[@]+"${after[@]}"}
+  # settings.json allows the bridge's Artifact tool, so its calls skip auto
+  # mode's review. These deny rules block the actions that delete an artifact,
+  # rewrite its data or post as the user: those are done on the home account.
+  CLAUDE_CONFIG_DIR="$dir" real ${before[@]+"${before[@]}"} --append-system-prompt "$prompt" --disallowedTools Artifact \
+    'mcp__main__Artifact(action:delete)' 'mcp__main__Artifact(action:write_db)' \
+    'mcp__main__Artifact(action:reply)' 'mcp__main__Artifact(action:resolve)' ${after[@]+"${after[@]}"}
 }
 
 next_account() {   # next_account <tried accounts, space separated>: the untried account that has used least, if any has quota

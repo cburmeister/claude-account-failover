@@ -18,15 +18,20 @@ say "  ok"
 
 settings="$HOME/.claude/settings.json"
 if [[ -s $settings ]]; then
-  say "Removing the two hooks from ~/.claude/settings.json"
+  say "Removing the two hooks and the allow rule from ~/.claude/settings.json"
   settings_file=$(real "$settings")
   tmp=$(mktemp)
-  jq --arg guard "~/bin/publish-artifact --guard" --arg failover "~/bin/claude-account failover-hook" '
+  jq --arg guard "~/bin/publish-artifact --guard" --arg failover "~/bin/claude-account failover-hook" --arg bridge "mcp__main__Artifact" '
     def strip: map(.hooks |= map(select(.command != $guard and .command != $failover))) | map(select((.hooks | length) > 0));
     if .hooks then
       .hooks |= with_entries(.value |= strip) | .hooks |= with_entries(select((.value | length) > 0))
       | if (.hooks | length) == 0 then del(.hooks) else . end
     else . end
+    | if .permissions.allow then
+        .permissions.allow |= map(select(. != $bridge))
+        | if (.permissions.allow | length) == 0 then del(.permissions.allow) else . end
+        | if (.permissions | length) == 0 then del(.permissions) else . end
+      else . end
   ' "$settings_file" > "$tmp" && cat "$tmp" > "$settings_file"
   rm -f "$tmp" "$settings_file.before-claude-account-failover"
   say "  ok"
