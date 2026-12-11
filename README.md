@@ -89,6 +89,24 @@ its limits, then starts on the account that has used least. Subcommands
 session on a secondary account, a `claude` that the session starts stays on
 that account; inside a home-account session it is picked afresh.
 
+`claude-account list` shows that choice before you make it. It prints one row
+per account, one column per limit, the highest of them as `USED`, and when that
+limit resets. A `*` marks the account `claude` would start on, and the last
+line says why:
+
+```console
+$ claude-account list
+  #  ACCOUNT                   5H    7D  FABLE  USED  RESETS
+  1  you@example.com (home)   41%   88%    92%   92%  Sun 15:00 (in 1d 23h)
+* 2  you+2@example.com        12%   35%    48%   48%  Tue 15:00 (in 3d 23h)
+  3  you+3@example.com         0%   61%    70%   70%  Wed 15:00 (in 4d 23h)
+
+* auto picks account 2: the home account is at 85% or more.
+```
+
+A model column, such as `FABLE`, appears when any account has a weekly limit
+of its own for that model.
+
 Usage numbers from before a limit reset do not count. An account whose
 sign-in has ended is passed by, with one line that says how to renew it. If
 the pick fails for any reason, `claude` starts on the home account.
