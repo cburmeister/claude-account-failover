@@ -42,7 +42,7 @@ Three steps.
 ./install
 ```
 
-This links five commands into `~/bin`, adds two hooks to
+This links five commands into `~/bin`, adds two hooks and one allow rule to
 `~/.claude/settings.json`, and runs the doctor. One of the commands is a
 stand-in named `claude`. It must come before the real Claude Code on `PATH`;
 the installer adds a marked line to your shell file only when it does not.
@@ -109,7 +109,7 @@ same artifact.
 Whoever makes a request to claude.ai owns the result. So a secondary account
 never makes those requests. Claude Code can run as an MCP server, and it can
 run its Chrome tools as one too; a secondary account's session starts both as
-the home account and calls them. Five pieces do the work:
+the home account and calls them. Six pieces do the work:
 
 - **`claude`** is a stand-in on `PATH` that runs `claude-account auto`. A
   shell function would only cover what you type. A stand-in also covers
@@ -140,6 +140,16 @@ the home account and calls them. Five pieces do the work:
   notes the session id and stops the Claude Code that `claude-account`
   started, and no other. `claude-account` is still running underneath and
   resumes that session on another account.
+- **The allow rule** is `mcp__main__Artifact` in `permissions.allow`, so a
+  second account can always publish, read and list through the bridge. In
+  auto mode, Claude Code's classifier reviews every call that no rule covers,
+  and it blocked 4 of the first 8 bridge calls. A call that matches an allow
+  rule is resolved before the classifier sees it ([how auto mode evaluates actions](https://code.claude.com/docs/en/permission-modes#how-auto-mode-evaluates-actions)).
+  Because those calls skip review, `claude-account` also starts a second
+  account with deny rules for the tool's `delete`, `write_db`, `reply` and
+  `resolve` actions: do those on the home account. ArtifactComments and
+  ArtifactData have no allow rule and keep the review. The home account has
+  no `main` server, so there the rule matches nothing.
 
 The `chrome` server is `claude --claude-in-chrome-mcp`, run as the home
 account, because the Chrome extension is signed in to one account and shows
@@ -170,11 +180,11 @@ claude-account doctor --deep   # also republishes a test page and runs two small
 ```
 
 It checks that each account's folder is signed in as a different account, that
-the guard blocks and allows the right calls, that the hooks, links and each
-account's servers are in place, that `claude` on `PATH` is the stand-in and
-reaches the real program, that the bridge answers as the home account, and
-that the Chrome server sees a browser. It exits non-zero if something needs
-fixing, and says what.
+the guard blocks and allows the right calls, that the hooks, the allow rule,
+the links and each account's servers are in place, that `claude` on `PATH` is
+the stand-in and reaches the real program, that the bridge answers as the home
+account, and that the Chrome server sees a browser. It exits non-zero if
+something needs fixing, and says what.
 
 The first `--deep` run publishes a small page named Account Doctor Page on the
 home account. Later runs update that page. The stamped copy it publishes is
@@ -186,10 +196,11 @@ kept in `~/.local/state/claude-account-failover`, not in this repo.
 ./uninstall
 ```
 
-This removes the links, the two hooks and the shell line, and puts back any
-command the installer moved aside. It does not sign an account out or delete an
-account's folder; it prints the command for that. Until you do, a session
-started with `CLAUDE_CONFIG_DIR` set by hand can own artifacts again.
+This removes the links, the two hooks, the allow rule and the shell line, and
+puts back any command the installer moved aside. It does not sign an account
+out or delete an account's folder; it prints the command for that. Until you
+do, a session started with `CLAUDE_CONFIG_DIR` set by hand can own artifacts
+again.
 
 ## Limits
 

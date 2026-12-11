@@ -76,6 +76,8 @@ guard 0 "main account: a new Doc is allowed"                -            '{"tool
 echo "Wiring"
 check "settings.json runs the guard before Artifact and Docs calls" \
   jq -e '[.hooks.PreToolUse[]? | select(.matcher | test("Artifact")) | .hooks[]?.command | select(test("publish-artifact --guard"))] | length > 0' "$main_dir/settings.json"
+check "settings.json allows the bridge's Artifact tool, so auto mode does not review each call" \
+  jq -e '(.permissions.allow // []) | any(. == "mcp__main__Artifact")' "$main_dir/settings.json"
 check "settings.json moves a session to another account when it hits a rate limit" \
   jq -e '[.hooks.StopFailure[]? | select(.matcher | test("rate_limit")) | .hooks[]?.command | select(test("claude-account failover-hook"))] | length > 0' "$main_dir/settings.json"
 echo '{"error":"rate_limit","session_id":"x"}' | env -u CLAUDE_ACCOUNT_FAILOVER "$repo/bin/claude-account" failover-hook >/dev/null 2>&1 \

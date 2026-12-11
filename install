@@ -1,13 +1,14 @@
 #!/usr/bin/env bash
 # install: set up claude-account-failover on this machine. Safe to run again.
 #
-#   ./install             link the commands, add the hooks, run the check
+#   ./install             link the commands, add the hooks and the rule, run the check
 #   ./install --no-shell  never touch the shell startup file
 #
 # It changes up to three things, and ./uninstall undoes each of them:
 #   ~/bin                    links to this repo's commands, one of them a `claude`
 #                            stand-in that picks the account and runs the real Claude Code
-#   ~/.claude/settings.json  two hooks (a copy of the file is kept the first time)
+#   ~/.claude/settings.json  two hooks and an allow rule for the bridge's Artifact tool
+#                            (a copy of the file is kept the first time)
 #   ~/.zshrc or ~/.bashrc    only when ~/bin is not ahead of Claude Code on PATH:
 #                            a marked line that puts it first
 # shellcheck disable=SC2088,SC2016   # the ~ and $HOME in the hook commands and the shell line are written literally, on purpose
@@ -45,23 +46,25 @@ done
 say "  ok  claude (the stand-in), claude-account, publish-artifact, claude-account-bridge, claude-account-doctor"
 say "  ok  the real Claude Code is $real"
 
-say "Adding the two hooks to ~/.claude/settings.json"
+say "Adding the two hooks and the bridge's allow rule to ~/.claude/settings.json"
 settings="$HOME/.claude/settings.json"
 mkdir -p "$HOME/.claude"
 [[ -s $settings ]] || echo '{}' > "$settings"
 jq -e . "$settings" >/dev/null || { say "  $settings is not valid JSON. Fix it and run this again."; exit 1; }
 settings_file=$(real "$settings")
 tmp=$(mktemp)
-jq --arg guard "~/bin/publish-artifact --guard" --arg failover "~/bin/claude-account failover-hook" '
+jq --arg guard "~/bin/publish-artifact --guard" --arg failover "~/bin/claude-account failover-hook" --arg bridge "mcp__main__Artifact" '
   def has($c): any(.[]?; any(.hooks[]?; .command == $c));
   .hooks //= {}
   | .hooks.PreToolUse = ((.hooks.PreToolUse // []) | if has($guard) then . else . + [
       {matcher: "Artifact|mcp__claude_ai_Claude_Docs__.*", hooks: [{type: "command", command: $guard}]}] end)
   | .hooks.StopFailure = ((.hooks.StopFailure // []) | if has($failover) then . else . + [
       {matcher: "rate_limit", hooks: [{type: "command", command: $failover}]}] end)
+  | .permissions //= {}
+  | .permissions.allow = ((.permissions.allow // []) | if any(.[]; . == $bridge) then . else . + [$bridge] end)
 ' "$settings_file" > "$tmp"
 if cmp -s "$tmp" "$settings_file"; then
-  say "  ok  both hooks were already there"
+  say "  ok  both hooks and the rule were already there"
 else
   [[ -e $settings_file.before-claude-account-failover ]] || cp "$settings_file" "$settings_file.before-claude-account-failover"
   cat "$tmp" > "$settings_file"

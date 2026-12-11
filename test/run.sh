@@ -128,13 +128,13 @@ chk dirs-are-extra-accounts "$(claude-account dirs | wc -l | tr -d ' ')" 2
 # --- what a secondary account gets -----------------------------------------------------
 line=$(ran claude-account 2 -p hi)
 has extra-account-instruction "$line" "--append-system-prompt This session runs on a secondary Claude account"
-chk extra-account-flags-last "${line##* --disallowedTools }" "Artifact"
+chk extra-account-flags-last "${line##* --disallowedTools }" "Artifact mcp__main__Artifact(action:delete) mcp__main__Artifact(action:write_db) mcp__main__Artifact(action:reply) mcp__main__Artifact(action:resolve)"
 chk home-account-no-flags    "$(ran claude-account 1 -p hi)" "account=1 depth=0 args=-p hi"
 chk subcommand-no-flags   "$(ran claude-account 2 doctor)" "account=2 depth=0 args=doctor"
 : > "$FAKE_LOG"; claude-account 2 -p hi --append-system-prompt "MINE ONE" --append-system-prompt="MINE TWO" >/dev/null 2>&1
 chk callers-prompt-one-flag "$(grep -c -- '--append-system-prompt' "$FAKE_LOG")" 1
-chk callers-prompt-kept     "$(grep -c -e '^MINE ONE$' -e '^MINE TWO --disallowedTools Artifact$' "$FAKE_LOG")" 2
-has flags-before-dashdash   "$(ran claude-account 2 -p -- -hi)" "--disallowedTools Artifact -- -hi"
+chk callers-prompt-kept     "$(grep -c -e '^MINE ONE$' -e '^MINE TWO --disallowedTools Artifact mcp__main__Artifact(action:delete) mcp__main__Artifact(action:write_db) mcp__main__Artifact(action:reply) mcp__main__Artifact(action:resolve)$' "$FAKE_LOG")" 2
+has flags-before-dashdash   "$(ran claude-account 2 -p -- -hi)" "--disallowedTools Artifact mcp__main__Artifact(action:delete) mcp__main__Artifact(action:write_db) mcp__main__Artifact(action:reply) mcp__main__Artifact(action:resolve) -- -hi"
 cfg=$HOME/.claude-2/.claude.json
 chk account-chrome-off       "$(jq -r '.claudeInChromeDefaultEnabled' "$cfg")" "false"
 chk account-servers          "$(jq -r '.mcpServers | keys | join(",")' "$cfg")" "chrome,main"
@@ -225,7 +225,7 @@ chk publish-cleans-up     "$(n /tmp 'pa.*')" "$before"
 
 # --- install and uninstall, in a second empty home ------------------------------------
 H2=$T/home2; mkdir -p "$H2/.claude" "$H2/bin"
-printf '{"model":"opus","hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":"echo mine"}]}]}}\n' > "$H2/.claude/settings.json"
+printf '{"model":"opus","permissions":{"allow":["Bash(ls)"]},"hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":"echo mine"}]}]}}\n' > "$H2/.claude/settings.json"
 printf '# mine\n' > "$H2/.zshrc"; echo '#!/bin/sh' > "$H2/bin/publish-artifact"
 cp "$H2/.claude/settings.json" "$T/settings.orig"; cp "$H2/.zshrc" "$T/zshrc.orig"
 inst() { HOME=$H2 SHELL=/bin/zsh PATH="$H2/bin:$T/real:$T/tools:/usr/bin:/bin" "$@" 2>&1; }
@@ -233,6 +233,7 @@ out=$(inst ./install)
 has install-finishes      "$out" "claude-account add"
 chk install-standin       "$(HOME=$H2 PATH="$H2/bin:$T/real:$T/tools:/usr/bin:/bin" claude --version)" "9.9.9 (fake Claude Code)"
 chk install-hooks         "$(jq -r '[.hooks.PreToolUse[].hooks[].command, .hooks.StopFailure[].hooks[].command] | join(" | ")' "$H2/.claude/settings.json")" "echo mine | ~/bin/publish-artifact --guard | ~/bin/claude-account failover-hook"
+chk install-allow         "$(jq -r '.permissions.allow | join(" ")' "$H2/.claude/settings.json")" "Bash(ls) mcp__main__Artifact"
 chk install-shell-alone   "$(cmp -s "$T/zshrc.orig" "$H2/.zshrc" && echo same)" "same"
 cp "$H2/.claude/settings.json" "$T/settings.once"; inst ./install >/dev/null
 chk install-twice-same    "$(cmp -s "$T/settings.once" "$H2/.claude/settings.json" && echo same)" "same"
